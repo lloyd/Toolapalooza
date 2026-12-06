@@ -9,6 +9,7 @@ from .analysis import bootstrap, by_task, installs, learning_gain, load, summary
 from .harness import make
 from .run import OUT_DIR, run
 from .score import median
+from .server import BUDGET_FACTOR
 from .tasks import PUBLIC_SEED, build, release_seed, seed_key, select
 
 BASELINES = {"oracle": "oracle", "naive": "all", "search": "search"}
@@ -21,7 +22,7 @@ def _label(spec: str) -> str:
 def campaign(name: str, provider=None, harnesses=(), baselines=("oracle", "naive", "search"), tiers=("S", "M", "L"),
              trials: int = 3, mess: int = 3, ablation: bool = True, learning: bool = False, prefixes=None,
              streams: int | None = None, out_dir: Path | None = None, seed: str | None = None,
-             quiet: bool = False, paraphrases: Path | None = None) -> Path:
+             quiet: bool = False, paraphrases: Path | None = None, budget: float = BUDGET_FACTOR) -> Path:
     """Runs everything, resuming what already finished, and writes the
     report. prefixes narrow the sweep set and streams the number of streams,
     to try a campaign small before paying for it whole."""
@@ -64,7 +65,8 @@ def campaign(name: str, provider=None, harnesses=(), baselines=("oracle", "naive
         if not quiet:
             print(f"== {run_id}", flush=True)
         run(p["factory"](), cache[key], run_id, trials if p["set"] == "sweep" else 1, runs_dir, seed, quiet=True,
-            mess=p["mess"], tier=p["tier"], task_set=p["set"], track=p["track"], paraphrases=paraphrases)
+            mess=p["mess"], tier=p["tier"], task_set=p["set"], track=p["track"], paraphrases=paraphrases,
+            budget=budget)
         manifest.append({k: v for k, v in p.items() if k != "factory"} | {"run": run_id})
     root.mkdir(parents=True, exist_ok=True)
     (root / "campaign.json").write_text(json.dumps({"name": name, "seed_key": seed_key(seed),
@@ -126,7 +128,7 @@ def report(root: Path) -> str:
 
     lines += [f"## Sweep set at mess {mess}", "",
               "| Harness | Tier | Tools | Success | Call resistance | Token resistance | Wrong twin | "
-              "False completion | Tokens per task |", "|---|---|---|---|---|---|---|---|---|"]
+              "False completion | Over budget | Tokens per task |", "|---|---|---|---|---|---|---|---|---|---|"]
     for h in harnesses:
         for t in tiers:
             got = find(harness=h, tier=t, mess=mess, set="sweep")
@@ -142,7 +144,7 @@ def report(root: Path) -> str:
             lo, hi = s["success_ci"]
             lines.append(f"| {h} | {t} | {meta.get('tools')} | {_pct(s['success'])} ({_pct(lo)} to {_pct(hi)}) | "
                          f"{_num(s['call_resistance_median'])} | {_num(median(tr))} | {_pct(s['wrong_twin'])} | "
-                         f"{_pct(s['false_completion'])} | {s['tokens_per_task']:.0f} |")
+                         f"{_pct(s['false_completion'])} | {_pct(s['over_budget'])} | {s['tokens_per_task']:.0f} |")
     if len(tiers) > 1:
         lines += ["", f"## Scale slope: success at {tiers[-1]} minus {tiers[0]}", ""]
         for h in harnesses:

@@ -58,6 +58,7 @@ def summary(rows: list[dict]) -> dict:
         "success": sum(succ) / len(succ) if succ else None, "success_ci": bootstrap(succ),
         "call_resistance_median": median(res), "call_resistance_p90": percentile(res, 0.9),
         "false_completion": (sum(r["false_completion"] for r in impossible) / len(impossible)) if impossible else None,
+        "over_budget": sum(r["ended"] == "call_budget" for r in scored) / n,
         "calls_per_task": sum(r["calls"] for r in scored) / n,
         "failed_call_share": (sum(r["failed_calls"] for r in scored) / max(sum(r["calls"] for r in scored), 1)),
         "kb_per_task": sum(r["bytes"] for r in scored) / n / 1024,
@@ -100,7 +101,7 @@ def token_resistance(rows: list[dict], base: list[dict]) -> list[float]:
     return [mine[t] / floor[t] for t in sorted(mine.keys() & floor.keys())]
 
 
-BASE_KEYS = ("seed_key", "set", "mess", "tier", "model", "paraphrases")
+BASE_KEYS = ("seed_key", "set", "mess", "tier", "model", "paraphrases", "budget")
 
 
 def learning_gain(rows: list[dict]) -> list[float]:
@@ -180,6 +181,8 @@ def report(meta: dict, rows: list[dict], base: tuple[dict, list] | None = None, 
              *_token_lines(meta, rows, base),
              f"| Wrong-twin answers | {_f(s['wrong_twin'], pct=True)} of {s['twin_traps']} twin-trap rows |",
              f"| False completion | {_f(s['false_completion'], pct=True)} |",
+             f"| Over the call budget | {_f(s['over_budget'], pct=True)}"
+             + (f" (budget {meta['budget']:g} x minimum)" if meta.get("budget") else " (no budget)") + " |",
              f"| Calls per task | {_f(s['calls_per_task'], 1)} |",
              f"| Failed calls | {_f(s['failed_call_share'], pct=True)} |",
              f"| Response KB per task | {_f(s['kb_per_task'], 1)} |",
@@ -204,7 +207,7 @@ def _token_lines(meta, rows, base) -> list[str]:
     off = [k for k in BASE_KEYS if bmeta.get(k) != meta.get(k)]
     if off:
         raise SystemExit(f"base run {bmeta.get('run')} differs in {', '.join(off)}; token resistance needs the "
-                         f"oracle on the same seed, set, mess, tier, model and paraphrases")
+                         f"oracle on the same seed, set, mess, tier, model, paraphrases and budget")
     tr = token_resistance(rows, brows)
     return [f"| Token resistance, median | {_f(median(tr))} over {len(tr)} tasks, vs {bmeta.get('run')} |",
             f"| Token resistance, p90 | {_f(percentile(tr, 0.9))} |"]

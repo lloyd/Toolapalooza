@@ -255,6 +255,9 @@ class AgentHarness(Harness):
                   "input_schema": {"type": "object", "properties": {"reason": {"type": "string"}},
                                    "required": ["reason"]}}]
         system = SYSTEM
+        if task.get("budget"):
+            system += (f" You may make at most {task['budget']} calls to the company's tools on this request; "
+                       f"a call past that is refused and the request counts as failed.")
         if self.mode == "search":
             searcher = Searcher(defs)
             system += SEARCH_HINT
@@ -305,7 +308,7 @@ class CommandHarness(Harness):
     stdin and writes one per line on stdout:
 
       {"op": "start", "track": "stateless", "catalog": URL}       -> {}
-      {"op": "task", "id": ..., "prompt": ..., "schema": ..., "catalog": URL}
+      {"op": "task", "id": ..., "prompt": ..., "schema": ..., "budget": N, "catalog": URL}
                                 -> {"answer": ...} or {"unable": "..."}, plus "usage" if it has one
       {"op": "end"}                                               -> {"usage": {...}} or {}
 
@@ -340,7 +343,7 @@ class CommandHarness(Harness):
 
     def task(self, task, catalog_url):
         return self._ask({"op": "task", "id": task["id"], "prompt": task["prompt"], "schema": task["schema"],
-                          "catalog": catalog_url}, TASK_SECONDS)
+                          "budget": task.get("budget"), "catalog": catalog_url}, TASK_SECONDS)
 
     def end(self):
         try:

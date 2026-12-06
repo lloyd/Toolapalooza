@@ -54,6 +54,8 @@ if cmd == "next":
             print("ALL DONE: no more tasks."); sys.exit()
         time.sleep(1); waited += 1
     print("TASK", t["id"]); print("Request:", t["prompt"]); print("Answer schema:", json.dumps(t["schema"]))
+    if t.get("budget"):
+        print(f"Call budget: {t['budget']} `call`s for this request. One more is refused and the request fails.")
     print("Packages:")
     for p in sorted(http(t["catalog"])["packages"], key=lambda p: p["name"]):
         print(f"  {p['name']}: {p['description']} ({p['tools']} tools)")

@@ -9,6 +9,15 @@ from .engine import Package, ToolError, result_text
 from .world import World
 
 CALL_CAP = 200
+# A task may spend this many times its minimum calls, and never fewer than the
+# floor, which leaves room to look before declining a task that needs none.
+BUDGET_FACTOR, BUDGET_FLOOR = 3.0, 10
+
+
+def budget_for(min_calls: int, factor: float) -> int:
+    if not factor:
+        return CALL_CAP
+    return min(CALL_CAP, max(BUDGET_FLOOR, int(factor * min_calls)))
 TOOLS_PAGE = 500
 PROTOCOL = "2025-06-18"
 
@@ -20,6 +29,7 @@ class Session:
     def __init__(self, world: World, packages: dict[str, Package]):
         self.world, self.packages = world, packages
         self.calls = []
+        self.budget = CALL_CAP
         self.lock = threading.Lock()
 
 
@@ -50,8 +60,8 @@ class Backend:
     def call(self, s: Session, pkg: Package, tool: str, args, via: str) -> tuple[bool, object]:
         with s.lock:
             t0 = time.perf_counter()
-            if len(s.calls) >= CALL_CAP:
-                ok, out = False, pkg.error(ToolError("budget", f"this task has used all {CALL_CAP} calls"))
+            if len(s.calls) >= s.budget:
+                ok, out = False, pkg.error(ToolError("budget", f"this task has used all {s.budget} of its calls"))
             else:
                 try:
                     ok, out = True, pkg.call(s.world, tool, args)
@@ -65,7 +75,8 @@ class Backend:
         root = f"{base_url}/t/{token}"
         return {"packages": [{"name": p.name, "title": p.title, "description": p.description, "tools": len(p.tools),
                               "mcp": f"{root}/mcp/{p.name}", "openapi": f"{root}/openapi/{p.name}.json",
-                              "http": f"{root}/http/{p.name}"} for p in s.packages.values()]}
+                              "http": f"{root}/http/{p.name}"} for p in s.packages.values()],
+                "budget": s.budget, "calls": len(s.calls)}
 
     def openapi(self, base_url: str, token: str, pkg: Package) -> dict:
         paths = {}

@@ -135,7 +135,7 @@ def cmd_campaign(a):
     baselines = [] if a.baselines == "none" else a.baselines.split(",")
     root = campaign(a.name, _provider(a), a.harness or [], baselines, a.tiers.split(","), a.trials, a.mess,
                     not a.no_ablation, a.learning, a.tasks.split(",") if a.tasks else None, a.streams,
-                    paraphrases=_paraphrases(a))
+                    paraphrases=_paraphrases(a), budget=a.budget)
     print((root / "report.md").read_text())
     print(f"report: {root / 'report.md'}")
 
@@ -183,7 +183,7 @@ def cmd_run(a):
     from .run import run
     harness = make(a.harness, _provider(a), a.tools, a.model)
     out = run(harness, _tasks(a), a.run, a.trials, mess=a.mess, tier=a.tier, task_set=a.set, track=a.track,
-              paraphrases=_paraphrases(a))
+              paraphrases=_paraphrases(a), budget=a.budget)
     print()
     print(report(*load(str(out)), base=load(a.base) if a.base else None, install=installs(str(out))))
     print(f"rows: {out / 'rows.jsonl'}")
@@ -251,6 +251,8 @@ def main(argv=None):
     s.add_argument("--tasks", help="comma-separated sweep id prefixes, to try a campaign small first")
     s.add_argument("--streams", type=int, help="with --learning, only the first N streams")
     s.add_argument("--paraphrases", help="a file from `tpz paraphrase`: use its rewordings of the prompts")
+    s.add_argument("--budget", type=float, default=3.0,
+                   help="calls a task may make, as a multiple of its minimum (default 3, floor 10; 0 for no budget)")
     provider_args(s)
     s.set_defaults(fn=cmd_campaign)
 
@@ -317,6 +319,8 @@ def main(argv=None):
     s.add_argument("--run", help="run id; rerunning one resumes it")
     s.add_argument("--base", help="an oracle run on the same seed, set, mess and model, for token resistance")
     s.add_argument("--paraphrases", help="a file from `tpz paraphrase`: use its rewordings of the prompts")
+    s.add_argument("--budget", type=float, default=3.0,
+                   help="calls a task may make, as a multiple of its minimum (default 3, floor 10; 0 for no budget)")
     bench_args(s)
     provider_args(s)
     s.set_defaults(fn=cmd_run)
