@@ -26,10 +26,13 @@ def doctor(provider=None) -> bool:
 
     from . import engine, tasks
     from .world import generate
-    check("package specs", lambda: ", ".join(f"{p.name} ({len(p.tools)} tools)" for p in engine.load().values()),
+    seed = tasks.release_seed()
+    check("package specs", lambda: ", ".join(f"{p.name} ({len(p.tools)} tools)" for p in engine.load(seed, 3).values())
+          + " at mess 3",
           "a spec in packages/ is malformed: the error names the file and field")
     check("world", lambda: f"{sum(len(t) for t in generate(tasks.release_seed()).data.values())} records", "file a bug")
-    check("tasks", lambda: f"{len(tasks.build())} tasks, seed key {tasks.seed_key(tasks.release_seed())}",
+    check("tasks", lambda: f"{len(tasks.build(seed, engine.load(seed, 3), 'sweep'))} sweep tasks at mess 3, "
+          f"seed key {tasks.seed_key(seed)}",
           "a reference program disagrees with the world: the error names the task")
 
     def wire():
@@ -37,8 +40,9 @@ def doctor(provider=None) -> bool:
         from .harness import ReferenceHarness
         from .run import run
         with tempfile.TemporaryDirectory() as d:
-            out = run(ReferenceHarness(), tasks.select(tasks.build(), ["lookup-01", "write-01"]), "doctor",
-                      out_dir=Path(d), quiet=True)
+            sweep = tasks.build(seed, engine.load(seed, 3), "sweep")
+            out = run(ReferenceHarness(), tasks.select(sweep, ["lookup-01", "write-01"]), "doctor",
+                      out_dir=Path(d), quiet=True, mess=3, task_set="sweep")
             _, rows = load(str(out))
         if not all(r["success"] for r in rows):
             raise RuntimeError("the reference replay failed")

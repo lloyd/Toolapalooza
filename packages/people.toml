@@ -1,0 +1,86 @@
+format = 1
+tier = "S"
+name = "people"
+title = "People"
+description = "HR: employees, teams, hiring, time off, equipment and offices."
+
+[style]
+naming = "kebab"
+ids = "prefixed"
+dates = "us"
+paging = "page"
+page_size = 20
+errors = "text"
+prefixes = { person = "EMP", team = "ORG", event = "CAL" }
+
+[resources.person]
+noun = "employee"
+fields = { name = "full_name", email = "work_email", title = "job_title", team = "org_unit", manager = "reports_to", location = "office" }
+ops = ["list", "get", "search", "count", "create", "update", "delete"]
+filters = ["team", "manager", "location"]
+search = ["name", "email"]
+required = ["name", "email", "team"]
+actions = [
+  { name = "transfer", params = ["team"], description = "Move an employee to another team." },
+  { name = "change_manager", params = ["manager"], description = "Change who an employee reports to." },
+  { name = "relocate", params = ["location"], description = "Change the office an employee works from." },
+]
+
+[resources.team]
+noun = "org_unit"
+fields = { name = "name", lead = "head" }
+ops = ["list", "get", "search", "count", "create", "update", "delete"]
+search = ["name"]
+required = ["name", "lead"]
+
+[resources.candidate]
+fields = { name = "name", email = "email", role = "role", stage = "stage", recruiter = "recruiter", applied = "applied_on" }
+ops = ["list", "get", "search", "count", "create", "update", "delete"]
+filters = ["stage", "recruiter", "role"]
+search = ["name", "email", "role"]
+required = ["name", "email", "role", "recruiter"]
+defaults = { stage = "applied", applied = "now" }
+actions = [
+  { name = "advance", params = ["stage"], description = "Move a candidate to a stage of the hiring process." },
+  { name = "reject", set = { stage = "rejected" }, description = "Turn a candidate down." },
+  { name = "hire", set = { stage = "hired" }, description = "Record that a candidate accepted an offer." },
+]
+
+[resources.leave]
+noun = "time_off"
+plural = "time_off"
+fields = { person = "employee", start = "first_day", end = "last_day", kind = "type", status = "status" }
+ops = ["list", "get", "search", "count", "create", "update", "delete"]
+verbs = { create = "request" }
+filters = ["person", "kind", "status"]
+search = ["kind"]
+required = ["person", "start", "end", "kind"]
+writable = ["person", "start", "end", "kind"]
+defaults = { status = "requested" }
+actions = [
+  { name = "approve", set = { status = "approved" }, description = "Approve a time-off request." },
+  { name = "deny", set = { status = "denied" }, description = "Deny a time-off request." },
+]
+
+[resources.asset]
+noun = "equipment"
+plural = "equipment"
+fields = { tag = "tag", kind = "kind", holder = "holder", purchased = "purchased_on" }
+ops = ["list", "get", "search", "count", "create", "update", "delete"]
+filters = ["kind", "holder"]
+search = ["tag"]
+required = ["tag", "kind"]
+actions = [{ name = "reassign", params = ["holder"], description = "Give a piece of equipment to someone else." }]
+
+[resources.room]
+noun = "office_room"
+fields = { name = "name", floor = "floor", seats = "seats" }
+ops = ["list", "get", "count"]
+
+[resources.event]
+mirror = true
+noun = "calendar_event"
+fields = { title = "title", organizer = "organizer", start = "starts", minutes = "minutes" }
+filters = ["organizer"]
+search = ["title"]
+describe = { list = "Events from the company calendar, as of the last directory sync. Pages are numbered from 1, at most 20 per page." }

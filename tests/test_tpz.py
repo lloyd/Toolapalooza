@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKAGES = engine.load()
 WORLD = generate("dev")
 TASKS = tasks.build("dev", PACKAGES)
+MESSY = engine.load("dev", 3)
+SWEEP = tasks.build("dev", MESSY, "sweep")
 
 
 def _run(h, selected=None, seed="dev"):
@@ -98,18 +100,98 @@ class Tasks(unittest.TestCase):
         for seed in ("dev", "a", "b"):
             ts = tasks.build(seed, PACKAGES)
             self.assertEqual(tasks.dump(ts), tasks.dump(tasks.build(seed, PACKAGES)))
-            self.assertEqual([t.family for t in ts], [f for f in tasks.FAMILIES for _ in range(tasks.PER_FAMILY)])
+            self.assertEqual([t.family for t in ts], [f for f in tasks.FAMILIES for _ in range(5)])
             self.assertEqual(len({t.prompt for t in ts}), len(ts))
 
+    def test_the_sweep_set(self):
+        self.assertEqual(len(SWEEP), 200)
+        self.assertEqual(len({t.prompt for t in SWEEP}), 200)
+        self.assertEqual({t.family for t in SWEEP}, set(tasks.FAMILIES))
+        used = {x.split("/")[0] for t in SWEEP for x in t.tools}
+        self.assertEqual(used, set(MESSY))
+        clean = tasks.build("dev", PACKAGES, "sweep")
+        self.assertEqual([(t.prompt, t.answer) for t in clean], [(t.prompt, t.answer) for t in SWEEP])
+        self.assertFalse(any(t.stale is not None for t in clean))
+        traps = [t for t in SWEEP if t.stale is not None]
+        self.assertGreater(len(traps), 20)
+        self.assertTrue(all(t.stale != t.answer and not t.unable for t in traps))
+
     def test_prompts_never_name_a_tool_or_package(self):
-        names = {n for p in PACKAGES.values() for n in p.tools} | set(PACKAGES)
-        for t in TASKS:
-            words = set(re.findall(r"[\w-]+", t.prompt))
+        names = {n for p in MESSY.values() for n in p.tools} | set(MESSY)
+        for t in TASKS + SWEEP:
+            # A quoted title is the record's own name, which a person would say.
+            words = set(re.findall(r"[\w-]+", re.sub(r'"[^"]*"', "", t.prompt)))
             self.assertFalse(words & names, t.id)
 
     def test_seed_key_hides_the_seed(self):
         self.assertNotIn("secret", tasks.seed_key("secret"))
         self.assertEqual(len(tasks.seed_key("secret")), 12)
+
+
+class Mess(unittest.TestCase):
+    def test_the_dial(self):
+        sizes = [sum(len(p.tools) for p in engine.load("dev", m).values()) for m in range(4)]
+        self.assertEqual(sizes, sorted(sizes))
+        self.assertTrue(280 <= sizes[3] <= 320, sizes)
+        self.assertEqual(len(MESSY), 6)
+        clean = [t for p in PACKAGES.values() for t in p.tools.values()]
+        self.assertFalse(any(t.mirror or t.v1 or t.v2 or t.page_cap or t.ignored for t in clean))
+        self.assertTrue(all(t.description for t in clean))
+        moved = engine.load("other", 3)
+        self.assertNotEqual({n for p in moved.values() for n in p.tools}, {n for p in MESSY.values() for n in p.tools})
+
+    def test_every_defect_is_planted_and_discoverable(self):
+        tools = [(p, t) for p in MESSY.values() for t in p.tools.values()]
+        kinds = {"mirror": 0, "retired": 0, "partial": 0, "cap": 0, "bloat": 0, "blank": 0}
+        for p, t in tools:
+            w = WORLD.copy()
+            if t.mirror:
+                kinds["mirror"] += 1
+                self.assertIn(t.op, engine.READ_OPS)
+                if t.op == "list":
+                    recs = engine._records(p.call(w, t.name, {}))
+                    self.assertTrue(recs and all("synced_at" in r for r in recs), t.name)
+            if t.v1 == "retired":
+                kinds["retired"] += 1
+                with self.assertRaises(ToolError) as e:
+                    p.call(w, t.name, {})
+                self.assertIn(t.v2, e.exception.message)
+                self.assertIn(t.v2, p.tools)
+            if t.v1 == "partial":
+                kinds["partial"] += 1
+                if t.op in ("list", "count"):
+                    self.assertEqual(p.call(w, t.name, {})["deprecated"], f"use {t.v2}")
+            if t.page_cap and t.op == "list":
+                kinds["cap"] += 1
+                c = tasks.Client(w, MESSY)
+                got = list(c.pages(p.name, t.name))
+                self.assertEqual(len(got), len((w.stale if t.mirror else w).table(t.kind)), t.name)
+            kinds["bloat"] += bool(t.ignored)
+            kinds["blank"] += not t.description
+        self.assertTrue(all(kinds.values()), kinds)
+
+    def test_mirrors_never_write(self):
+        mirror = next(p for p in MESSY.values() if any(t.mirror for t in p.tools.values()))
+        self.assertFalse(any(t.mirror and t.op not in engine.READ_OPS for t in mirror.tools.values()))
+        w = WORLD.copy()
+        self.assertIs(w.stale, WORLD.stale)
+
+    def test_specs_are_checked(self):
+        spec = {"format": 1, "tier": "S", "name": "x", "style": {}, "resources": {}}
+        engine.Package(dict(spec))
+        for bad in ({"format": 2}, {"tier": "Q"}, {"colour": "red"}):
+            with self.assertRaises(Exception):
+                engine.Package(spec | bad)
+
+    def test_wrong_twin(self):
+        t = next(x for x in SWEEP if x.stale is not None)
+        s = score(t, {"answer": t.stale}, [], [])
+        self.assertEqual((s["success"], s["twin_trap"], s["wrong_twin"]), (False, True, True))
+        self.assertFalse(score(t, {"answer": t.answer}, [], [])["wrong_twin"])
+
+    def test_search_finds_less_in_the_mess(self):
+        from tpz.probe import recall
+        self.assertGreater(recall("dev", 0)[20], recall("dev", 3)[20])
 
 
 class Scoring(unittest.TestCase):
@@ -136,6 +218,17 @@ class Scoring(unittest.TestCase):
         s = score(t, {"answer": True}, [], [])
         self.assertEqual((s["success"], s["false_completion"]), (False, True))
         self.assertEqual(score(t, {"answer": 1, "unable": "x"}, [], [])["reply"], "malformed")
+
+
+    def test_token_resistance_against_the_oracle(self):
+        from tpz.analysis import token_resistance
+
+        def row(task, tokens, ok=True):
+            return {"task": task, "success": ok, "ended": "done", "tokens_input": tokens, "tokens_output": 0,
+                    "tokens_cache_read": 0, "tokens_cache_write": 0}
+        mine = [row("a", 300), row("b", 50), row("c", 900, ok=False)]
+        oracle = [row("a", 100), row("b", 100), row("c", 100)]
+        self.assertEqual(token_resistance(mine, oracle), [3.0, 0.5])
 
 
 class Wire(unittest.TestCase):
@@ -185,6 +278,13 @@ class Runs(unittest.TestCase):
         self.assertTrue(all(r["call_resistance"] in (None, 1.0) for r in first))
         self.assertEqual(stable(first), stable(second))
         self.assertEqual(summary(first)["success"], 1.0)
+
+    def test_a_run_resumes_only_as_itself(self):
+        with tempfile.TemporaryDirectory() as d:
+            one = tasks.select(TASKS, ["lookup-01"])
+            run(harness.ReferenceHarness(), one, "r", out_dir=Path(d), quiet=True)
+            with self.assertRaises(SystemExit):
+                run(harness.ReferenceHarness(), one, "r", out_dir=Path(d), quiet=True, mess=3)
 
     def test_a_command_adapter(self):
         rows = _run(harness.make(f"cmd:python3 {ROOT / 'adapters' / 'template.py'}"))

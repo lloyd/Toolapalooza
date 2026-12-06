@@ -7,13 +7,41 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .rng import seed_of
-from .world import NOW, SCHEMA, World
+from .rng import Rng, seed_of
+from .world import NOW, SCHEMA, SYNCED, World
 
 PACKAGES_DIR = Path(__file__).resolve().parent.parent / "packages"
 
 PREFIXES = {"person": "USR", "team": "TEAM", "project": "PRJ", "ticket": "TCK", "document": "DOC", "message": "MSG",
-            "event": "EVT", "invoice": "INV"}
+            "event": "EVT", "invoice": "INV", "repo": "REPO", "pull_request": "PR", "deploy": "DEP", "alert": "ALR",
+            "customer": "CUS", "deal": "DEAL", "candidate": "CAN", "leave": "LV", "expense": "EXP", "label": "LBL",
+            "sprint": "SPR", "channel": "CH", "room": "ROOM", "webhook": "HOOK", "vendor": "VEN", "asset": "AST"}
+
+FORMAT = 1
+TIERS = ("S", "M", "L")
+OPS = ("list", "get", "search", "count", "create", "update", "delete")
+READ_OPS = ("list", "get", "search", "count")
+SPEC_KEYS = {"format", "name", "title", "description", "tier", "style", "mess", "resources"}
+RESOURCE_KEYS = {"noun", "plural", "fields", "ops", "filters", "search", "required", "writable", "defaults",
+                 "actions", "describe", "verbs", "mirror"}
+
+# Planted defects and the share of tools each reaches at mess 3; the dial
+# scales them linearly. Starting proposals, to be replaced by rates measured
+# on real catalogs. Twins are mirror resources, present with this chance each.
+MESS = {"missing_description": 0.15, "autogen_description": 0.25, "twins": 1.0, "versions": 0.05,
+        "wrong_description": 0.01, "undocumented_paging": 0.20, "bloated_schema": 0.05}
+
+# Optional parameters a bloated schema accepts and ignores, as real APIs do.
+BLOAT = [("include_archived", "boolean"), ("locale", "string"), ("fields", "string"), ("expand", "string"),
+         ("sort_order", "string"), ("trace_id", "string"), ("client_version", "string"), ("timezone", "string"),
+         ("format", "string"), ("verbose", "boolean"), ("cache_ttl", "integer"), ("region", "string"),
+         ("tenant_id", "string"), ("request_source", "string"), ("pretty", "boolean"), ("callback", "string"),
+         ("api_version", "string"), ("include_meta", "boolean"), ("idempotency_key", "string"),
+         ("highlight", "boolean"), ("view", "string"), ("depth", "integer"), ("since_version", "integer"),
+         ("include_deleted", "boolean"), ("lang", "string"), ("annotate", "boolean"), ("compress", "boolean"),
+         ("partition", "string"), ("consistency", "string"), ("hint", "string"), ("strict_mode", "boolean"),
+         ("correlation_id", "string"), ("experimental", "boolean"), ("source_app", "string"), ("shard", "integer"),
+         ("include_counts", "boolean")]
 
 STYLES = {"naming": ("snake", "camel", "kebab"), "ids": ("prefixed", "numeric", "opaque"),
           "dates": ("iso", "unix", "us"), "paging": ("cursor", "page", "offset"),
@@ -35,6 +63,11 @@ class Tool:
     op: str
     kind: str
     action: dict = field(default_factory=dict)
+    mirror: bool = False
+    v1: str = ""
+    v2: str = ""
+    page_cap: int | None = None
+    ignored: frozenset = frozenset()
 
     def definition(self) -> dict:
         return {"name": self.name, "description": self.description, "inputSchema": self.input_schema}
@@ -55,13 +88,27 @@ class Resource:
     actions: list
     describe: dict
     verbs: dict
+    mirror: bool
 
 
 class Package:
     """One package spec, served over any world. Tools have no code of their
     own: each is an operation on a resource, rendered in the package's style."""
 
-    def __init__(self, spec: dict):
+    def __init__(self, spec: dict, seed: str = "dev", mess: int = 0, source: str = "spec"):
+        if not 0 <= mess <= 3:
+            raise ValueError("mess runs from 0 to 3")
+        bad = set(spec) - SPEC_KEYS
+        if bad:
+            raise ValueError(f"{source}: unknown key {sorted(bad)[0]!r}")
+        if spec.get("format") != FORMAT:
+            raise ValueError(f"{source}: needs format = {FORMAT}")
+        if spec.get("tier") not in TIERS:
+            raise ValueError(f"{source}: tier must be one of {', '.join(TIERS)}")
+        self.tier, self.seed, self.mess = spec["tier"], seed, mess
+        self.shares = MESS | spec.get("mess", {})
+        if set(self.shares) - set(MESS):
+            raise ValueError(f"{source}: unknown defect {sorted(set(self.shares) - set(MESS))[0]!r}")
         self.name = spec["name"]
         self.title = spec.get("title", self.name)
         self.description = spec.get("description", "")
@@ -71,13 +118,73 @@ class Package:
                 raise ValueError(f"{self.name}: style.{k} must be one of {', '.join(allowed)}")
         self.page_size = spec.get("style", {}).get("page_size", 20)
         self.prefixes = PREFIXES | spec.get("style", {}).get("prefixes", {})
-        self.resources = {k: self._resource(k, r) for k, r in spec.get("resources", {}).items()}
+        self.resources = {}
+        for k, r in spec.get("resources", {}).items():
+            bad = set(r) - RESOURCE_KEYS
+            if bad:
+                raise ValueError(f"{source}: resources.{k} has unknown key {sorted(bad)[0]!r}")
+            res = self._resource(k, r)
+            if res.mirror and not Rng("twin", seed, self.name, k).chance(self.shares["twins"] * mess / 3):
+                continue
+            self.resources[k] = res
         self.tools = {}
         for res in self.resources.values():
             for op in res.ops:
                 self._add(self._tool(res, op))
             for act in res.actions:
                 self._add(self._action_tool(res, act))
+        self.logical = {}
+        if mess:
+            self._plant()
+
+    def _plant(self):
+        """Puts this package's share of each defect on its tools, chosen by
+        the seed. Every defect shows itself to a caller who probes."""
+        scale = self.mess / 3
+        sh = {k: v * scale for k, v in self.shares.items()}
+        clean = {n: t.description for n, t in self.tools.items()}
+        for name in list(self.tools):
+            t = self.tools[name]
+            rng = Rng("mess", self.seed, self.name, name)
+            u_desc, u_wrong, u_ver, u_bloat, u_page = (rng.next() / 2 ** 64 for _ in range(5))
+            if u_desc < sh["missing_description"]:
+                t.description = ""
+            elif u_desc < sh["missing_description"] + sh["autogen_description"]:
+                t.description = " ".join(re.sub(r"([a-z])([A-Z])", r"\1 \2", name).replace("_", " ")
+                                         .replace("-", " ").lower().split()).capitalize() + "."
+            elif u_wrong < sh["wrong_description"]:
+                others = sorted(n for n in clean if self.tools[n].op != t.op and clean[n])
+                t.description = clean[rng.pick(others)]
+            if u_bloat < sh["bloated_schema"]:
+                extra = rng.sample(BLOAT, rng.between(30, len(BLOAT)))
+                props = t.input_schema["properties"]
+                names = []
+                for p, typ in extra:
+                    pname = self.param(*p.split("_"))
+                    if pname not in props:
+                        props[pname] = {"type": typ}
+                        names.append(pname)
+                t.ignored = frozenset(names)
+            if t.op in ("list", "search") and u_page < sh["undocumented_paging"]:
+                t.page_cap = rng.between(max(2, self.page_size // 4), self.page_size - 1)
+            if u_ver < sh["versions"] and not t.mirror:
+                v2 = Tool(self._versioned(name), clean[name], copy.deepcopy(t.input_schema), t.op, t.kind,
+                          t.action, page_cap=None, ignored=t.ignored)
+                if v2.name in self.tools:
+                    continue
+                t.v1 = "partial" if t.op in READ_OPS and rng.chance(0.5) else "retired"
+                t.v2 = v2.name
+                self.tools[v2.name] = v2
+                self.logical[name] = v2.name
+
+    def _versioned(self, name: str) -> str:
+        if self.style["naming"] == "camel":
+            return name + "V2"
+        return name + ("-v2" if self.style["naming"] == "kebab" else "_v2")
+
+    def resolve(self, name: str) -> str:
+        """The working tool for a logical name: v2 where mess retired v1."""
+        return self.logical.get(name, name)
 
     def _add(self, tool: Tool):
         if tool.name in self.tools:
@@ -92,10 +199,17 @@ class Package:
             if f not in SCHEMA[kind]:
                 raise ValueError(f"{self.name}: {kind} has no field {f!r}")
         noun = r.get("noun", kind)
-        return Resource(kind, noun, r.get("plural", noun + "s"), fields, r.get("ops", ["list", "get"]),
+        mirror = r.get("mirror", False)
+        ops = r.get("ops", list(READ_OPS) if mirror else ["list", "get"])
+        for op in ops:
+            if op not in OPS:
+                raise ValueError(f"{self.name}: {kind} has unknown op {op!r}")
+            if mirror and op not in READ_OPS:
+                raise ValueError(f"{self.name}: {kind} is a mirror, so it can only be read")
+        return Resource(kind, noun, r.get("plural", noun + "s"), fields, ops,
                         r.get("filters", []), r.get("search", []), r.get("required", []),
                         r.get("writable", list(fields)), r.get("defaults", {}), r.get("actions", []),
-                        r.get("describe", {}), r.get("verbs", {}))
+                        r.get("describe", {}), r.get("verbs", {}), mirror)
 
     def name_for(self, verb: str, noun: str) -> str:
         words = verb.split("_") + noun.split("_")
@@ -116,7 +230,7 @@ class Package:
     # Tool definitions
 
     def _tool(self, res: Resource, op: str) -> Tool:
-        noun = res.plural if op in ("list", "search") else res.noun
+        noun = res.plural if op in ("list", "search", "count") else res.noun
         props, required = {}, []
         if op in ("get", "update", "delete"):
             props[self.id_param(res)] = self._id_schema(res.kind, f"The {res.noun}'s id.")
@@ -124,9 +238,10 @@ class Package:
         if op == "search":
             props["query"] = {"type": "string", "description": f"Text to find in {self._or(res, res.search)}."}
             required.append("query")
-        if op in ("list", "search"):
+        if op in ("list", "search", "count"):
             for f in res.filters:
                 props[res.fields[f]] = self._field_schema(res.kind, f, "Only " + res.plural + " with this value.")
+        if op in ("list", "search"):
             props |= self._paging_schema()
         if op in ("create", "update"):
             for f in res.writable:
@@ -134,7 +249,8 @@ class Package:
             if op == "create":
                 required += [res.fields[f] for f in res.required]
         text = res.describe.get(op) or self._describe(res, op)
-        return Tool(self.name_for(res.verbs.get(op, op), noun), text, _object(props, required), op, res.kind)
+        return Tool(self.name_for(res.verbs.get(op, op), noun), text, _object(props, required), op, res.kind,
+                    mirror=res.mirror)
 
     def _action_tool(self, res: Resource, act: dict) -> Tool:
         props = {self.id_param(res): self._id_schema(res.kind, f"The {res.noun}'s id.")}
@@ -155,6 +271,9 @@ class Package:
             return f"List {res.plural}.{by} {paging}"
         if op == "search":
             return f"Search {res.plural} by text in {self._or(res, res.search)}, ignoring case. {paging}"
+        if op == "count":
+            by = f" Filter by {self._or(res, res.filters)}." if res.filters else ""
+            return f"Count {res.plural}.{by}"
         if op == "get":
             return f"Get one {res.noun} by id."
         if op == "create":
@@ -300,7 +419,32 @@ class Package:
             raise ToolError("unknown_tool", f"{self.name} has no tool {name!r}")
         if not isinstance(args, dict):
             raise ToolError("invalid_argument", "arguments must be an object")
-        known = set(tool.input_schema["properties"])
+        if tool.v1 == "retired":
+            raise ToolError("deprecated", f"{name} was retired; use {tool.v2}")
+        kept = {k: v for k, v in args.items() if k not in tool.ignored}
+        out = self._call(world.stale if tool.mirror else world, tool, kept)
+        if tool.mirror:
+            out = self._stamp(out)
+        if tool.v1 == "partial":
+            out = self._partial(out, tool)
+        return out
+
+    def _stamp(self, out):
+        synced = _fmt_time(SYNCED, "datetime", self.style["dates"])
+        for rec in _records(out):
+            rec["synced_at"] = synced
+        return out
+
+    def _partial(self, out, tool):
+        for rec in _records(out):
+            for k in list(rec)[3:]:
+                del rec[k]
+        if isinstance(out, dict):
+            out["deprecated"] = f"use {tool.v2}"
+        return out
+
+    def _call(self, world: World, tool: Tool, args: dict):
+        known = set(tool.input_schema["properties"]) - tool.ignored
         extra = sorted(set(args) - known)
         if extra:
             raise ToolError("invalid_argument", f"unknown argument {extra[0]!r}; expected {', '.join(sorted(known))}")
@@ -309,7 +453,10 @@ class Package:
                 raise ToolError("invalid_argument", f"missing required argument {r!r}")
         res = self.resources[tool.kind]
         if tool.op in ("list", "search"):
-            return self._list(world, res, args, tool.op == "search")
+            return self._list(world, res, args, tool.op == "search", tool.page_cap)
+        if tool.op == "count":
+            match = self._fields(world, res, args, res.filters)
+            return {"count": len(self._match(world, res, match))}
         if tool.op == "create":
             record = {f: None for f in SCHEMA[res.kind]}
             for f, v in res.defaults.items():
@@ -342,10 +489,13 @@ class Package:
     def _fields(self, world, res, args, allowed) -> dict:
         return {f: self.decode(world, res.kind, f, args[res.fields[f]]) for f in allowed if res.fields[f] in args}
 
-    def _list(self, world, res, args, search: bool) -> dict:
-        match = self._fields(world, res, args, res.filters)
-        rows = [(n, r) for n, r in sorted(world.table(res.kind).items())
+    def _match(self, world, res, match) -> list:
+        return [(n, r) for n, r in sorted(world.table(res.kind).items())
                 if all(r.get(f) == v or (isinstance(r.get(f), list) and v in r[f]) for f, v in match.items())]
+
+    def _list(self, world, res, args, search: bool, cap: int | None) -> dict:
+        match = self._fields(world, res, args, res.filters)
+        rows = self._match(world, res, match)
         if search:
             q = args["query"]
             if not isinstance(q, str) or not q.strip():
@@ -353,6 +503,10 @@ class Package:
             q = q.strip().casefold()
             rows = [(n, r) for n, r in rows if any(q in str(r.get(f) or "").casefold() for f in res.search)]
         start, size = self._page(args)
+        if cap and size > cap:
+            # Pages are numbered in the size actually served, so paging through still reaches every item.
+            start = start // size * cap if self.style["paging"] == "page" else start
+            size = cap
         items = [self.render(res.kind, n, r) for n, r in rows[start:start + size]]
         more = start + size < len(rows)
         p = self.style["paging"]
@@ -424,7 +578,18 @@ def _parse_time(v, t: str, style: str, api: str) -> int:
 def _default(kind: str, f: str, v):
     if v == "now":
         return NOW - NOW % 86_400 if SCHEMA[kind][f] == "date" else NOW
+    if v == "none":
+        return None
     return copy.deepcopy(v)
+
+
+def _records(out) -> list[dict]:
+    if not isinstance(out, dict):
+        return []
+    for key in ("items", "data", "results"):
+        if isinstance(out.get(key), list):
+            return out[key]
+    return [out] if "id" in out else []
 
 
 def _object(props: dict, required: list) -> dict:
@@ -434,12 +599,13 @@ def _object(props: dict, required: list) -> dict:
     return s
 
 
-def load(names: list[str] | None = None, directory: Path = PACKAGES_DIR) -> dict[str, Package]:
-    paths = sorted(directory.glob("*.toml"))
+def load(seed: str = "dev", mess: int = 0, tier: str = "S", directory: Path = PACKAGES_DIR) -> dict[str, Package]:
+    """Every package in the tier (tiers nest: S is in M, M is in L), with
+    the seed's mess at this level."""
     pkgs = {}
-    for p in paths:
-        pkg = Package(tomllib.loads(p.read_text()))
-        if names is None or pkg.name in names:
+    for p in sorted(directory.glob("*.toml")):
+        pkg = Package(tomllib.loads(p.read_text()), seed, mess, p.name)
+        if TIERS.index(pkg.tier) <= TIERS.index(tier):
             pkgs[pkg.name] = pkg
     return pkgs
 

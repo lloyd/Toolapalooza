@@ -35,11 +35,14 @@ def _digest(text: str) -> str:
 
 
 def run(harness, tasks=None, run_id: str | None = None, trials: int = 1, out_dir: Path | None = None,
-        seed: str | None = None, quiet: bool = False) -> Path:
+        seed: str | None = None, quiet: bool = False, mess: int = 0, tier: str = "S",
+        task_set: str = "smoke") -> Path:
+    """Runs the tasks against the catalog for (seed, mess, tier). Tasks
+    passed in must have been built against that same catalog."""
     seed = release_seed() if seed is None else seed
-    packages = engine.load()
+    packages = engine.load(seed, mess, tier)
     world = generate(seed)
-    tasks = build(seed, packages) if tasks is None else tasks
+    tasks = build(seed, packages, task_set) if tasks is None else tasks
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     run_id = run_id or re.sub(r"[^A-Za-z0-9_.-]+", "-", f"{harness.name}-{harness.model}-{stamp}")[:80]
     out = (out_dir or OUT_DIR / "runs") / run_id
@@ -52,11 +55,18 @@ def run(harness, tasks=None, run_id: str | None = None, trials: int = 1, out_dir
             if r["ended"] != "harness_error":
                 done.add((r["task"], r["trial"]))
     meta = {"run": run_id, "harness": harness.name, "model": harness.model, "track": "stateless",
-            "seed_key": seed_key(seed), "public_seed": seed == PUBLIC_SEED, "commit": commit(),
+            "seed_key": seed_key(seed), "public_seed": seed == PUBLIC_SEED, "set": task_set, "mess": mess,
+            "tier": tier, "tools": sum(len(p.tools) for p in packages.values()), "commit": commit(),
             "version": __version__, "packages": _digest("".join(sorted(p.read_text() for p in
                                                                          engine.PACKAGES_DIR.glob("*.toml")))),
             "tasks": len(tasks), "trials": trials}
-    (out / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    meta_path = out / "meta.json"
+    if done and meta_path.exists():
+        before = json.loads(meta_path.read_text())
+        for k in ("harness", "model", "seed_key", "set", "mess", "tier"):
+            if before.get(k, meta[k]) != meta[k]:
+                raise SystemExit(f"run {run_id} has {k} {before[k]!r}, not {meta[k]!r}: name a new run to change it")
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n")
 
     backend = Backend(world, packages)
     with Server(backend) as server, rows_path.open("a") as rows:

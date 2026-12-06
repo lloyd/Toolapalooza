@@ -43,9 +43,13 @@ def score(task, reply, state: list, calls: list) -> dict:
     else:
         answer_ok = kind == "answer" and matches(task.schema, task.answer, reply["answer"])
     success = answer_ok and state_ok
+    # The answer a stale twin mirror gives, when it differs from the truth.
+    wrong_twin = (task.stale is not None and kind == "answer" and not answer_ok
+                  and matches(task.schema, task.stale, reply["answer"]))
     n = len(calls)
     return {"success": success, "answer_ok": answer_ok, "state_ok": state_ok, "reply": kind,
-            "false_completion": task.unable and kind == "answer", "calls": n,
+            "false_completion": task.unable and kind == "answer", "twin_trap": task.stale is not None,
+            "wrong_twin": wrong_twin, "calls": n,
             "failed_calls": sum(1 for c in calls if not c["ok"]), "min_calls": task.min_calls,
             "call_resistance": round(n / task.min_calls, 4) if success and task.min_calls else None,
             "bytes": sum(c["bytes"] for c in calls), "extra_writes": len([c for c in state if c not in task.state])}
