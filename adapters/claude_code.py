@@ -54,6 +54,22 @@ def last_json(text: str):
     return None
 
 
+RESERVED = {"workspace"}
+
+
+def missing(stdout: str, names: list) -> list:
+    """Packages Claude Code did not connect to, by its own first event. None missing if it sent no such event."""
+    for line in stdout.splitlines():
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(ev, dict) and ev.get("subtype") == "init":
+            ok = {s.get("name") for s in ev.get("mcp_servers") or [] if s.get("status") == "connected"}
+            return [n for n in names if n not in ok]
+    return []
+
+
 def result(stdout: str):
     for line in reversed(stdout.splitlines()):
         try:
@@ -86,6 +102,8 @@ def main():
             packages = json.load(r)["packages"]
         with tempfile.TemporaryDirectory() as d:
             cfg = Path(d) / "mcp.json"
+            for p in packages:  # Claude Code drops a server with a name it keeps for itself, and says nothing
+                p["name"] = p["name"] + "-pkg" if p["name"] in RESERVED else p["name"]
             cfg.write_text(json.dumps({"mcpServers": {p["name"]: {"type": "http", "url": p["mcp"]}
                                                       for p in packages}}))
             cmd = [a.claude, "-p", "--output-format", "stream-json", "--verbose",
@@ -105,6 +123,10 @@ def main():
             Path(a.traces).mkdir(parents=True, exist_ok=True)
             (Path(a.traces) / f"{msg.get('id', n)}.jsonl").write_text(stdout)
         turn = result(stdout)
+        lost = missing(stdout, [p["name"] for p in packages])
+        if lost:
+            print(json.dumps({"error": f"claude did not connect to: {', '.join(lost)}"}), flush=True)
+            continue
         if turn is None:
             print(json.dumps({"error": note}), flush=True)
             continue
