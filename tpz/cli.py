@@ -96,11 +96,46 @@ def cmd_realism(a):
         print(line)
 
 
+def cmd_corpus(a):
+    from pathlib import Path
+
+    from . import corpus
+    d = Path(a.dir)
+    if a.action == "fetch":
+        print(f"{corpus.fetch(d, a.count)} documents in {d}")
+        return
+    tools = corpus.load(d)
+    if not tools:
+        raise SystemExit(f"{d}: no operations found; run `tpz corpus fetch` first")
+    m = corpus.measure(tools)
+    print(f"{m['tools']} operations in {len({t['doc'] for t in tools})} documents under {d}\n")
+    print("| Defect | Rate here | Share at mess 3 |\n|---|---|---|")
+    for k in ("missing_description", "autogen_description", "bloated_schema"):
+        print(f"| {k} | {m[k]:.1%} | {engine.MESS[k]:.0%} |")
+
+
+def cmd_paraphrase(a):
+    from pathlib import Path
+
+    from .paraphrase import make
+    provider = _provider(a)
+    if provider is None:
+        raise SystemExit("paraphrasing needs --provider")
+    doc = make(provider, _tasks(a), _packages(a), T.release_seed(), Path(a.file))
+    print(f"{len(doc['prompts'])} prompts reworded, {len(doc['rejected'])} left as generated: {a.file}")
+
+
+def _paraphrases(a):
+    from pathlib import Path
+    return Path(a.paraphrases) if a.paraphrases else None
+
+
 def cmd_campaign(a):
     from .campaign import campaign
     baselines = [] if a.baselines == "none" else a.baselines.split(",")
     root = campaign(a.name, _provider(a), a.harness or [], baselines, a.tiers.split(","), a.trials, a.mess,
-                    not a.no_ablation, a.learning, a.tasks.split(",") if a.tasks else None, a.streams)
+                    not a.no_ablation, a.learning, a.tasks.split(",") if a.tasks else None, a.streams,
+                    paraphrases=_paraphrases(a))
     print((root / "report.md").read_text())
     print(f"report: {root / 'report.md'}")
 
@@ -147,7 +182,8 @@ def cmd_run(a):
     from .harness import make
     from .run import run
     harness = make(a.harness, _provider(a), a.tools, a.model)
-    out = run(harness, _tasks(a), a.run, a.trials, mess=a.mess, tier=a.tier, task_set=a.set, track=a.track)
+    out = run(harness, _tasks(a), a.run, a.trials, mess=a.mess, tier=a.tier, task_set=a.set, track=a.track,
+              paraphrases=_paraphrases(a))
     print()
     print(report(*load(str(out)), base=load(a.base) if a.base else None, install=installs(str(out))))
     print(f"rows: {out / 'rows.jsonl'}")
@@ -214,6 +250,7 @@ def main(argv=None):
     s.add_argument("--learning", action="store_true", help="also run the streams on both tracks at the largest tier")
     s.add_argument("--tasks", help="comma-separated sweep id prefixes, to try a campaign small first")
     s.add_argument("--streams", type=int, help="with --learning, only the first N streams")
+    s.add_argument("--paraphrases", help="a file from `tpz paraphrase`: use its rewordings of the prompts")
     provider_args(s)
     s.set_defaults(fn=cmd_campaign)
 
@@ -235,6 +272,19 @@ def main(argv=None):
     s.add_argument("--tier", default="L", choices=engine.TIERS)
     s.add_argument("--vendor", help="the vendor name to replace (default: the first word of info.title)")
     s.set_defaults(fn=cmd_import)
+
+    s = sub.add_parser("corpus", help="real API descriptions: fetch a sample, or measure how messy they are")
+    s.add_argument("action", choices=["fetch", "measure"])
+    s.add_argument("dir", nargs="?", default="out/corpus")
+    s.add_argument("--count", type=int, default=200, help="documents to fetch (default 200)")
+    s.set_defaults(fn=cmd_corpus)
+
+    s = sub.add_parser("paraphrase", help="have a model reword the prompts once, into a file runs can take")
+    s.add_argument("file")
+    s.add_argument("--tasks", help="comma-separated id prefixes")
+    bench_args(s)
+    provider_args(s)
+    s.set_defaults(fn=cmd_paraphrase)
 
     s = sub.add_parser("stats", help="usage skew: how the reference programs' calls spread over the catalog")
     bench_args(s)
@@ -266,6 +316,7 @@ def main(argv=None):
     s.add_argument("--trials", type=int, default=1)
     s.add_argument("--run", help="run id; rerunning one resumes it")
     s.add_argument("--base", help="an oracle run on the same seed, set, mess and model, for token resistance")
+    s.add_argument("--paraphrases", help="a file from `tpz paraphrase`: use its rewordings of the prompts")
     bench_args(s)
     provider_args(s)
     s.set_defaults(fn=cmd_run)

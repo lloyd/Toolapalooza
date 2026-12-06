@@ -100,7 +100,7 @@ def token_resistance(rows: list[dict], base: list[dict]) -> list[float]:
     return [mine[t] / floor[t] for t in sorted(mine.keys() & floor.keys())]
 
 
-BASE_KEYS = ("seed_key", "set", "mess", "tier", "model")
+BASE_KEYS = ("seed_key", "set", "mess", "tier", "model", "paraphrases")
 
 
 def learning_gain(rows: list[dict]) -> list[float]:
@@ -204,7 +204,7 @@ def _token_lines(meta, rows, base) -> list[str]:
     off = [k for k in BASE_KEYS if bmeta.get(k) != meta.get(k)]
     if off:
         raise SystemExit(f"base run {bmeta.get('run')} differs in {', '.join(off)}; token resistance needs the "
-                         f"oracle on the same seed, set, mess, tier and model")
+                         f"oracle on the same seed, set, mess, tier, model and paraphrases")
     tr = token_resistance(rows, brows)
     return [f"| Token resistance, median | {_f(median(tr))} over {len(tr)} tasks, vs {bmeta.get('run')} |",
             f"| Token resistance, p90 | {_f(percentile(tr, 0.9))} |"]

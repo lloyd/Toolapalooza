@@ -576,5 +576,77 @@ class Agent(unittest.TestCase):
         self.assertEqual(s.search("send a message")[0]["name"], "workspace__sendMessage")
 
 
+class Reworder(providers.Provider):
+    """A scripted model: rewords most requests, and spoils those about
+    invoices by dropping every name, as a careless model would."""
+    name = "scripted"
+
+    def __init__(self):
+        super().__init__("scripted")
+
+    def conversation(self, system, user, tools):
+        text = "What was that invoice for?" if "invoice" in user else "Quick one when you have a moment. " + user
+        turn = providers.Turn(text, [], "end", providers.empty_usage(), 0.0)
+        return unittest.mock.Mock(next=lambda: turn)
+
+
+class Paraphrases(unittest.TestCase):
+    def test_a_rewording_must_keep_names_titles_numbers_and_conditions(self):
+        from tpz.paraphrase import accept
+        ask = 'How many tickets in the Lumen project are open? Count status open only, not in progress.'
+        self.assertTrue(accept(ask, "In the Lumen project, count only tickets with status open, not in progress.", set()))
+        self.assertFalse(accept(ask, "How many tickets does the project have open?", set()))
+        self.assertFalse(accept(ask, "How many open tickets are in the Lumen project?", set()))
+        self.assertFalse(accept(ask, "Use listTickets on the Lumen project: only open, not in progress.", {"listTickets"}))
+        self.assertFalse(accept('Close "Fix login".', 'Close the login fix.', set()))
+
+    def test_a_run_takes_the_file_and_still_scores(self):
+        from tpz.paraphrase import apply, make
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "p.json"
+            doc = make(Reworder(), SWEEP, MESSY, "dev", path, quiet=True)
+            self.assertGreater(len(doc["prompts"]), 100)
+            self.assertTrue(doc["rejected"])
+            again = make(Reworder(), SWEEP, MESSY, "dev", path, quiet=True)
+            self.assertEqual(again, doc)
+            reworded = apply(SWEEP, path, "dev")
+            self.assertTrue(all(a.prompt.split(" team. ")[0] == b.prompt.split(" team. ")[0]
+                                for a, b in zip(SWEEP, reworded)))
+            self.assertIn("Quick one", reworded[0].prompt)
+            with self.assertRaises(SystemExit):
+                apply(SWEEP, path, "another")
+            out = run(harness.ReferenceHarness(), SWEEP[:20], "p", out_dir=Path(d), seed="dev", quiet=True, mess=3,
+                      task_set="sweep", paraphrases=path)
+            meta, rows = load(str(out))
+            self.assertTrue(meta["paraphrases"])
+            self.assertEqual(summary(rows)["success"], 1.0)
+
+
+class Corpus(unittest.TestCase):
+    def test_measures_what_a_spec_shows(self):
+        from tpz import corpus
+        doc = {"paths": {"/things": {
+            "parameters": [{"name": "org"}],
+            "get": {"operationId": "listThings", "summary": "List things", "parameters": [{"$ref": "#/p/limit"}]},
+            "post": {"operationId": "createThing", "requestBody": {"content": {"application/json": {
+                "schema": {"properties": {f"f{i}": {} for i in range(30)}}}}}},
+            "delete": {"summary": "Removes one thing for good. It cannot be recovered."}}},
+            "p": {"limit": {"name": "limit"}}}
+        ops = corpus.operations(doc)
+        self.assertEqual([o["params"] for o in ops][0], ["org", "limit"])
+        m = corpus.measure(ops)
+        self.assertEqual((m["missing_description"], m["autogen_description"], m["bloated_schema"]),
+                         (1 / 3, 1 / 3, 1 / 3))
+
+    def test_realism_compares_against_a_corpus(self):
+        from tpz.realism import write_kits
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "c").mkdir()
+            (Path(d) / "c" / "a.json").write_text((ROOT / "tests" / "sample_openapi.json").read_text())
+            with self.assertRaises(SystemExit):
+                write_kits(Path(d) / "k", "dev", 3, "S", Path(d) / "c")
+            self.assertTrue((Path(d) / "k" / "review.csv").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
