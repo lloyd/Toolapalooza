@@ -1,0 +1,27 @@
+{
+  "openapi": "3.0.3",
+  "info": {"title": "Fabrikam Tracker API", "version": "2", "description": "The Fabrikam Tracker REST API."},
+  "paths": {
+    "/projects/{project_id}/issues": {
+      "get": {"operationId": "issues.listForProject", "summary": "List issues in a project",
+              "parameters": [{"name": "project_id", "in": "path"}, {"name": "state", "in": "query"},
+                             {"name": "assignee", "in": "query"}, {"name": "page", "in": "query"}]},
+      "post": {"operationId": "issues.create", "summary": "Open an issue in Fabrikam",
+               "requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/NewIssue"}}}}}
+    },
+    "/issues/{issue_id}": {
+      "get": {"operationId": "issues.get", "summary": "Get an issue"},
+      "patch": {"operationId": "issues.update", "description": "Update an issue's title or priority.",
+                "requestBody": {"content": {"application/json": {"schema": {"properties": {"title": {}, "priority": {}}}}}}},
+      "delete": {"operationId": "issues.delete"}
+    },
+    "/issues/{issue_id}/close": {"post": {"operationId": "issues.close", "summary": "Close an issue"}},
+    "/issues/{issue_id}/lock": {"post": {"operationId": "issues.lock", "summary": "Lock an issue's conversation"}},
+    "/search/issues": {"get": {"operationId": "search.issues", "summary": "Search issues",
+                               "parameters": [{"name": "q", "in": "query"}]}},
+    "/users/{username}": {"get": {"operationId": "users.get", "summary": "Get a user",
+                                   "parameters": [{"name": "username", "in": "path"}]}},
+    "/emojis": {"get": {"operationId": "emojis.list", "summary": "List emojis"}}
+  },
+  "components": {"schemas": {"NewIssue": {"properties": {"title": {}, "body": {}, "assignee": {}, "labels": {}}}}}
+}

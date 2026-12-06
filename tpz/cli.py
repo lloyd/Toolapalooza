@@ -36,6 +36,8 @@ def cmd_tools(a):
             continue
         print(f"{p.name}: {p.description} ({len(p.tools)} tools; "
               + ", ".join(f"{k} {v}" for k, v in p.style.items()) + ")")
+        if a.tier != "S" and not a.package:
+            continue
         for t in p.tools.values():
             print(f"  {t.name:<30} {t.description}")
             if a.schemas:
@@ -56,7 +58,42 @@ def cmd_gen(a):
 
 def cmd_verify(a):
     from .verify import verify
-    sys.exit(0 if verify(a.seeds.split(",") if a.seeds else None) else 1)
+    sys.exit(0 if verify(a.seeds.split(",") if a.seeds else None, tier=a.tier) else 1)
+
+
+def cmd_synth(a):
+    from pathlib import Path
+
+    from .specio import dumps
+    from .synth import specs
+    out = Path(a.dir)
+    out.mkdir(parents=True, exist_ok=True)
+    for spec in specs():
+        (out / f"{spec['name']}.toml").write_text(dumps(spec))
+    print(f"wrote {len(specs())} synthesized package specs (tiers M and L) to {out}")
+
+
+def cmd_import(a):
+    from .importer import convert, load_document
+    from .specio import dumps
+    spec, skipped = convert(load_document(a.document), a.name, a.tier, a.vendor)
+    engine.Package(spec, source=a.document)
+    sys.stdout.write(dumps(spec))
+    for s in skipped:
+        print(f"left out: {s}", file=sys.stderr)
+
+
+def cmd_stats(a):
+    from .probe import usage
+    print(usage(T.release_seed(), a.mess, a.tier, a.set))
+
+
+def cmd_realism(a):
+    from pathlib import Path
+
+    from .realism import write_kits
+    for line in write_kits(Path(a.dir), T.release_seed(), a.mess, a.tier, Path(a.corpus) if a.corpus else None):
+        print(line)
 
 
 def cmd_probe(a):
@@ -137,7 +174,29 @@ def main(argv=None):
 
     s = sub.add_parser("verify", help="check every reference program, here and over the wire")
     s.add_argument("--seeds", help="comma-separated seeds (default: TPZ_SEED and three others)")
+    s.add_argument("--tier", default="S", choices=engine.TIERS, help="catalog size tier (default S)")
     s.set_defaults(fn=cmd_verify)
+
+    s = sub.add_parser("synth", help="write the synthesized tier M and L package specs out as TOML")
+    s.add_argument("dir")
+    s.set_defaults(fn=cmd_synth)
+
+    s = sub.add_parser("import", help="turn an OpenAPI 3 JSON document into a package spec (TOML on stdout)")
+    s.add_argument("document")
+    s.add_argument("--name", required=True, help="the package's name")
+    s.add_argument("--tier", default="L", choices=engine.TIERS)
+    s.add_argument("--vendor", help="the vendor name to replace (default: the first word of info.title)")
+    s.set_defaults(fn=cmd_import)
+
+    s = sub.add_parser("stats", help="usage skew: how the reference programs' calls spread over the catalog")
+    bench_args(s)
+    s.set_defaults(fn=cmd_stats, set="streams")
+
+    s = sub.add_parser("realism", help="write the three realism-check kits for people to run")
+    s.add_argument("dir")
+    s.add_argument("--corpus", help="a directory of real OpenAPI JSON documents (for the distribution and blind test)")
+    bench_args(s, sets=False)
+    s.set_defaults(fn=cmd_realism)
 
     s = sub.add_parser("probe", help="without a model: how well BM25 finds each task's tools, by mess level")
     bench_args(s)

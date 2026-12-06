@@ -626,9 +626,11 @@ def _object(props: dict, required: list) -> dict:
 def load(seed: str = "dev", mess: int = 0, tier: str = "S", directory: Path = PACKAGES_DIR) -> dict[str, Package]:
     """Every package in the tier (tiers nest: S is in M, M is in L), with
     the seed's mess at this level."""
+    from .synth import specs
     if tier not in TIERS:
         raise ValueError(f"tier must be one of {', '.join(TIERS)}")
     found = [(tomllib.loads(p.read_text()), p.name) for p in sorted(directory.glob("*.toml"))]
+    found += [(spec, f"synthesized {spec['name']}") for spec in specs()]
     pkgs = {}
     for spec, source in found:
         if spec.get("tier") in TIERS and TIERS.index(spec["tier"]) <= TIERS.index(tier):
