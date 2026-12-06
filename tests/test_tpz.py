@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 import unittest
@@ -719,6 +720,27 @@ class Hardening(unittest.TestCase):
             h = harness.make(f"cmd:python3 {ROOT / 'adapters' / 'handoff.py'} {box}", None)
             out = run(h, one, "h", out_dir=Path(d), seed="dev", quiet=True)
             self.assertEqual(load(str(out))[1][0]["answer_ok"], True)
+
+    def test_the_claude_code_adapter_hands_over_servers_and_takes_the_answer(self):
+        one = tasks.select(TASKS, ["join-03"])  # its schema carries an x- note
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d) / "claude"
+            fake.write_text(f"""#!{sys.executable}
+import json, sys
+a = sys.argv
+servers = json.load(open(a[a.index("--mcp-config") + 1]))["mcpServers"]
+schema = json.loads(a[a.index("--json-schema") + 1])
+ok = len(servers) == 6 and "x-unordered" not in json.dumps(schema) and "at most" in sys.stdin.read()
+print(json.dumps({{"type": "result", "structured_output": {{"reply": {{"answer": {one[0].answer!r} if ok else None}}}},
+                  "usage": {{"input_tokens": 5, "output_tokens": 7, "cache_read_input_tokens": 11}}}}))
+""")
+            fake.chmod(0o755)
+            h = harness.make(f"cmd:python3 {ROOT / 'adapters' / 'claude_code.py'} --claude {fake} "
+                             f"--traces {Path(d) / 'traces'}", None)
+            out = run(h, one, "cc", out_dir=Path(d), seed="dev", quiet=True)
+            row = load(str(out))[1][0]
+            self.assertEqual((row["answer_ok"], row["tokens_input"], row["tokens_cache_read"]), (True, 5, 11))
+            self.assertTrue((Path(d) / "traces" / "join-03.jsonl").exists())
 
 
 if __name__ == "__main__":
