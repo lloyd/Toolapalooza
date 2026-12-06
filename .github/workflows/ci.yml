@@ -1,0 +1,28 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  sassy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - if: github.event_name == 'pull_request'
+        run: npx -y github:lloyd/sassy check --allow packages/ --base origin/${{ github.base_ref }}
+      - if: github.event_name != 'pull_request'
+        run: npx -y github:lloyd/sassy check --allow packages/
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: { python: ["3.12", "3.13"] }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ matrix.python }}" }
+      - run: pip install anthropic
+      - run: python -m unittest discover -s tests -t .
+      - run: python -m tpz verify
+      - run: python -m tpz doctor

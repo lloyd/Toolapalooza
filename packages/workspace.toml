@@ -1,0 +1,51 @@
+name = "workspace"
+title = "Workspace"
+description = "Documents, messages, calendar events and the company directory."
+
+[style]
+naming = "camel"
+ids = "numeric"
+dates = "unix"
+paging = "page"
+page_size = 25
+errors = "flag"
+
+[resources.document]
+fields = { title = "title", author = "authorId", project = "projectId", updated = "updatedAt", words = "wordCount", summary = "summary" }
+ops = ["list", "get", "search", "create", "update", "delete"]
+filters = ["author", "project"]
+search = ["title", "summary"]
+required = ["title", "author"]
+writable = ["title", "author", "project", "summary"]
+defaults = { updated = "now", words = 0 }
+
+[resources.message]
+fields = { sender = "from", recipient = "to", sent = "sentAt", subject = "subject", body = "body" }
+ops = ["list", "get", "search", "create", "delete"]
+verbs = { create = "send" }
+filters = ["sender", "recipient"]
+search = ["subject", "body"]
+required = ["sender", "recipient", "subject", "body"]
+writable = ["sender", "recipient", "subject", "body"]
+defaults = { sent = "now" }
+describe = { create = "Send a message from one person to another." }
+
+[resources.event]
+fields = { title = "title", organizer = "organizerId", attendees = "attendeeIds", start = "startsAt", minutes = "durationMinutes", room = "room" }
+ops = ["list", "get", "search", "create", "update", "delete"]
+filters = ["organizer", "attendees", "room"]
+search = ["title"]
+required = ["title", "organizer", "start"]
+defaults = { minutes = 30, room = "Video call", attendees = [] }
+
+[resources.person]
+noun = "person"
+plural = "people"
+fields = { name = "name", email = "email", title = "title", team = "teamId", manager = "managerId", location = "location" }
+ops = ["list", "get", "search"]
+filters = ["team", "location"]
+search = ["name", "email"]
+
+[resources.team]
+fields = { name = "name", lead = "leadId" }
+ops = ["list", "get"]

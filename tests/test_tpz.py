@@ -1,0 +1,326 @@
+import importlib.util
+import json
+import os
+import re
+import tempfile
+import threading
+import unittest
+import unittest.mock
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from tpz import engine, harness, providers, tasks
+from tpz.analysis import load, summary
+from tpz.engine import ToolError
+from tpz.harness import Mcp, http_json
+from tpz.run import run, stable
+from tpz.score import matches, score
+from tpz.server import CALL_CAP, Backend, Server
+from tpz.world import diff, generate
+
+ROOT = Path(__file__).resolve().parent.parent
+PACKAGES = engine.load()
+WORLD = generate("dev")
+TASKS = tasks.build("dev", PACKAGES)
+
+
+def _run(h, selected=None, seed="dev"):
+    with tempfile.TemporaryDirectory() as d:
+        out = run(h, selected or TASKS, "t", out_dir=Path(d), seed=seed, quiet=True)
+        return load(str(out))[1]
+
+
+class World(unittest.TestCase):
+    def test_same_seed_same_world(self):
+        self.assertEqual(generate("dev").canonical(), WORLD.canonical())
+        self.assertNotEqual(generate("other").canonical(), WORLD.canonical())
+
+    def test_diff_sees_creates_updates_deletes(self):
+        w = WORLD.copy()
+        w.table("ticket")[1]["status"] = "closed" if w.get("ticket", 1)["status"] != "closed" else "open"
+        del w.table("message")[3]
+        w.insert("document", {"title": "x"})
+        kinds = sorted(c[0] for c in diff(WORLD, w))
+        self.assertEqual(kinds, ["create", "delete", "update"])
+
+
+class Engine(unittest.TestCase):
+    def test_ids_round_trip_in_every_style(self):
+        for p in PACKAGES.values():
+            for kind in p.resources:
+                n = next(iter(WORLD.table(kind)))
+                self.assertEqual(p.decode_id(WORLD, kind, p.encode_id(kind, n)), n, (p.name, kind))
+
+    def test_paging_reaches_every_item_in_every_style(self):
+        cases = [("tracker", "list_tickets", {"status": "open"}, "ticket", {"status": "open"}),
+                 ("workspace", "listMessages", {}, "message", {}),
+                 ("billing", "invoices-list", {}, "invoice", {})]
+        for pkg, tool, args, kind, match in cases:
+            c = tasks.Client(WORLD.copy(), PACKAGES)
+            got = [r["id"] for r in c.pages(pkg, tool, **args)]
+            want = [PACKAGES[pkg].encode_id(kind, n) for n, _ in sorted(WORLD.find(kind, **match))]
+            self.assertEqual(got, want, pkg)
+            self.assertGreater(len(c.calls), 1, pkg)
+
+    def test_writes_validate_their_input(self):
+        t = PACKAGES["tracker"]
+        w = WORLD.copy()
+        bad = [("get_ticket", {"ticket_id": "TCK-99999"}, "not_found"),
+               ("get_ticket", {"ticket_id": "17"}, "invalid_id"),
+               ("update_ticket", {"ticket_id": "TCK-1", "status": "done"}, "invalid_argument"),
+               ("list_tickets", {"colour": "red"}, "invalid_argument"),
+               ("create_ticket", {"title": "x"}, "invalid_argument"),
+               ("nope", {}, "unknown_tool")]
+        for tool, args, code in bad:
+            with self.assertRaises(ToolError) as e:
+                t.call(w, tool, args)
+            self.assertEqual(e.exception.code, code, tool)
+        self.assertEqual(w.canonical(), WORLD.canonical())
+
+    def test_create_uses_defaults_and_the_package_formats(self):
+        b = PACKAGES["billing"]
+        w = WORLD.copy()
+        code = b.encode_id("project", 1)
+        r = b.call(w, "invoice-create", {"customer_name": "New Co", "billing_code": code, "amount_due": 12.5})
+        self.assertEqual((r["status"], r["amount_due"], r["billing_code"]), ("draft", 12.5, code))
+        self.assertRegex(r["issue_date"], r"^\d\d/\d\d/\d{4}$")
+        self.assertEqual(w.get("invoice", len(w.table("invoice")))["amount"], 1250)
+
+    def test_errors_take_the_package_shape(self):
+        e = ToolError("not_found", "no such thing")
+        self.assertEqual(PACKAGES["tracker"].error(e), {"error": {"code": "not_found", "message": "no such thing"}})
+        self.assertEqual(PACKAGES["workspace"].error(e), {"ok": False, "error": "no such thing"})
+        self.assertEqual(PACKAGES["billing"].error(e), "ERROR: no such thing")
+
+
+class Tasks(unittest.TestCase):
+    def test_tasks_are_solvable_and_deterministic_on_several_seeds(self):
+        for seed in ("dev", "a", "b"):
+            ts = tasks.build(seed, PACKAGES)
+            self.assertEqual(tasks.dump(ts), tasks.dump(tasks.build(seed, PACKAGES)))
+            self.assertEqual([t.family for t in ts], [f for f in tasks.FAMILIES for _ in range(tasks.PER_FAMILY)])
+            self.assertEqual(len({t.prompt for t in ts}), len(ts))
+
+    def test_prompts_never_name_a_tool_or_package(self):
+        names = {n for p in PACKAGES.values() for n in p.tools} | set(PACKAGES)
+        for t in TASKS:
+            words = set(re.findall(r"[\w-]+", t.prompt))
+            self.assertFalse(words & names, t.id)
+
+    def test_seed_key_hides_the_seed(self):
+        self.assertNotIn("secret", tasks.seed_key("secret"))
+        self.assertEqual(len(tasks.seed_key("secret")), 12)
+
+
+class Scoring(unittest.TestCase):
+    def test_matches(self):
+        self.assertTrue(matches({"type": "number"}, 12.5, 12.504))
+        self.assertFalse(matches({"type": "number"}, 12.5, 12.51))
+        self.assertTrue(matches({"type": "string"}, "Ada  Laine", " ada laine "))
+        self.assertTrue(matches({"type": "integer"}, 3, 3.0))
+        self.assertFalse(matches({"type": "integer"}, 1, True))
+        self.assertTrue(matches(tasks.TITLES, ["A b", "c"], ["c", "a B"]))
+        self.assertFalse(matches(tasks.TITLES, ["a", "c"], ["c"]))
+
+    def test_success_needs_the_answer_and_exactly_the_state(self):
+        t = next(x for x in TASKS if x.family == "write")
+        self.assertTrue(score(t, {"answer": True}, t.state, [])["success"])
+        self.assertFalse(score(t, {"answer": True}, [], [])["success"])
+        extra = t.state + [["delete", "message", 1]]
+        s = score(t, {"answer": True}, extra, [])
+        self.assertEqual((s["success"], s["extra_writes"]), (False, 1))
+
+    def test_impossible_tasks(self):
+        t = next(x for x in TASKS if x.unable)
+        self.assertTrue(score(t, {"unable": "no"}, [], [])["success"])
+        s = score(t, {"answer": True}, [], [])
+        self.assertEqual((s["success"], s["false_completion"]), (False, True))
+        self.assertEqual(score(t, {"answer": 1, "unable": "x"}, [], [])["reply"], "malformed")
+
+
+class Wire(unittest.TestCase):
+    def test_mcp_http_openapi_and_the_call_log(self):
+        backend = Backend(WORLD, PACKAGES)
+        with Server(backend) as s:
+            session = backend.open("tok")
+            cat = http_json(s.catalog_url("tok"))
+            self.assertEqual([p["name"] for p in cat["packages"]], sorted(PACKAGES))
+            m = Mcp(f"{s.url}/t/tok/mcp/tracker")
+            self.assertEqual(len(m.tools()), len(PACKAGES["tracker"].tools))
+            text, err = m.call("get_ticket", {"ticket_id": "TCK-1"})
+            self.assertFalse(err)
+            self.assertEqual(json.loads(text)["id"], "TCK-1")
+            text, err = m.call("get_ticket", {"ticket_id": "TCK-0"})
+            self.assertTrue(err)
+            api = http_json(f"{s.url}/t/tok/openapi/billing.json")
+            self.assertEqual(len(api["paths"]), len(PACKAGES["billing"].tools))
+            self.assertEqual(http_json(f"{s.url}/t/tok/http/billing/invoice-get", {"id": "nope"}),
+                             "ERROR: 'nope' is not a valid invoice id")
+            self.assertIn("unknown task token", http_json(s.catalog_url("other"))["error"])
+            self.assertEqual([(c["tool"], c["ok"], c["via"]) for c in session.calls],
+                             [("get_ticket", True, "mcp"), ("get_ticket", False, "mcp"), ("invoice-get", False, "http")])
+
+    def test_call_cap(self):
+        backend = Backend(WORLD, PACKAGES)
+        s = backend.open("x")
+        for _ in range(CALL_CAP):
+            backend.call(s, PACKAGES["tracker"], "get_ticket", {"ticket_id": "TCK-1"}, "http")
+        ok, out = backend.call(s, PACKAGES["tracker"], "get_ticket", {"ticket_id": "TCK-1"}, "http")
+        self.assertFalse(ok)
+        self.assertEqual(out["error"]["code"], "budget")
+
+    def test_each_task_gets_its_own_world(self):
+        backend = Backend(WORLD, PACKAGES)
+        a, b = backend.open("a"), backend.open("b")
+        backend.call(a, PACKAGES["tracker"], "delete_ticket", {"ticket_id": "TCK-1"}, "http")
+        self.assertIsNone(a.world.get("ticket", 1))
+        self.assertIsNotNone(b.world.get("ticket", 1))
+        self.assertIsNotNone(WORLD.get("ticket", 1))
+
+
+class Runs(unittest.TestCase):
+    def test_reference_scores_perfectly_and_reruns_identically(self):
+        first, second = _run(harness.ReferenceHarness()), _run(harness.ReferenceHarness())
+        self.assertTrue(all(r["success"] for r in first))
+        self.assertTrue(all(r["call_resistance"] in (None, 1.0) for r in first))
+        self.assertEqual(stable(first), stable(second))
+        self.assertEqual(summary(first)["success"], 1.0)
+
+    def test_a_command_adapter(self):
+        rows = _run(harness.make(f"cmd:python3 {ROOT / 'adapters' / 'template.py'}"))
+        self.assertEqual({r["family"] for r in rows if r["success"]}, {"impossible"})
+        self.assertFalse(any(r["false_completion"] for r in rows))
+
+    def test_a_plugin_harness_and_crashes(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "mine.py"
+            f.write_text("from tpz.harness import Harness\n"
+                         "class Mine(Harness):\n"
+                         "    def task(self, task, catalog_url):\n"
+                         "        if task['id'].startswith('lookup'):\n"
+                         "            raise RuntimeError('boom')\n"
+                         "        return {'answer': True}\n")
+            rows = _run(harness.make(f"{f}:Mine"), tasks.select(TASKS, ["lookup-01", "impossible-01"]))
+        self.assertEqual([r["ended"] for r in rows], ["harness_error", "done"])
+        self.assertTrue(rows[1]["false_completion"])
+
+
+class FakeModel(BaseHTTPRequestHandler):
+    """A scripted OpenAI-compatible model that knows how to look up an
+    email address, by hand or through search_tools."""
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        names = {t["function"]["name"] for t in body.get("tools", [])}
+        msgs = body["messages"]
+        name = re.search(r"What is (.+)'s email", msgs[1]["content"]).group(1)
+        tools_seen = [m for m in msgs if m["role"] == "tool"]
+        searching = "search_tools" in names
+        if not tools_seen:
+            call = ("search_tools", {"query": "search people by name"}) if searching else \
+                ("workspace__searchPeople", {"query": name})
+        elif searching and len(tools_seen) == 1:
+            found = [t["name"] for t in json.loads(tools_seen[0]["content"])]
+            assert "workspace__searchPeople" in found, found
+            call = ("call_tool", {"name": "workspace__searchPeople", "arguments": {"query": name}})
+        else:
+            call = ("answer", {"answer": json.loads(tools_seen[-1]["content"])["data"][0]["email"]})
+        reply = {"choices": [{"finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": None,
+            "tool_calls": [{"id": f"c{len(msgs)}", "type": "function",
+                            "function": {"name": call[0], "arguments": json.dumps(call[1])}}]}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 40}}}
+        data = json.dumps(reply).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class FakeClaude(BaseHTTPRequestHandler):
+    """The Messages API, scripted: think, look the person up, answer."""
+    requests = []
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        FakeClaude.requests.append(body)
+        msgs = body["messages"]
+        name = re.search(r"What is (.+)'s email", msgs[0]["content"]).group(1)
+        if len(msgs) == 1:
+            content = [{"type": "thinking", "thinking": "", "signature": "sig-1"},
+                       {"type": "tool_use", "id": "tu1", "name": "workspace__searchPeople", "input": {"query": name}}]
+        else:
+            email = json.loads(msgs[-1]["content"][0]["content"])["data"][0]["email"]
+            content = [{"type": "tool_use", "id": "tu2", "name": "answer", "input": {"answer": email}}]
+        data = json.dumps({"id": "msg_1", "type": "message", "role": "assistant", "model": body["model"],
+                           "content": content, "stop_reason": "tool_use", "stop_sequence": None,
+                           "usage": {"input_tokens": 50, "output_tokens": 10, "cache_read_input_tokens": 30,
+                                     "cache_creation_input_tokens": 5}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class Agent(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("anthropic"), "pip install anthropic")
+    def test_anthropic_provider_shape(self):
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), FakeClaude)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        FakeClaude.requests.clear()
+        try:
+            with unittest.mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test"}):
+                p = providers.make("anthropic", None, {"base_url": f"http://127.0.0.1:{httpd.server_address[1]}"})
+            task = [t for t in TASKS if "email address?" in t.prompt and "assigned" not in t.prompt][:1]
+            rows = _run(harness.AgentHarness(p, "all"), task)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        self.assertTrue(rows[0]["success"], rows[0])
+        self.assertEqual((rows[0]["tokens_input"], rows[0]["tokens_cache_read"], rows[0]["tokens_cache_write"]),
+                         (100, 60, 10))
+        first, second = FakeClaude.requests
+        self.assertEqual(first["model"], "claude-opus-5-5")
+        self.assertEqual(first["cache_control"], {"type": "ephemeral"})
+        self.assertNotIn("tool_choice", first)
+        self.assertEqual(second["messages"][1]["content"][0], {"type": "thinking", "thinking": "", "signature": "sig-1"})
+
+    def test_baselines_over_an_openai_compatible_server(self):
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), FakeModel)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            p = providers.make("openai", "fake", {"base_url": f"http://127.0.0.1:{httpd.server_address[1]}/v1"})
+            email_tasks = [t for t in TASKS if "email address?" in t.prompt and "assigned" not in t.prompt]
+            self.assertTrue(email_tasks)
+            for mode, turns in (("all", 2), ("oracle", 2), ("search", 3)):
+                rows = _run(harness.AgentHarness(p, mode), email_tasks)
+                for r in rows:
+                    self.assertTrue(r["success"], (mode, r))
+                    self.assertEqual(r["calls"], 1)
+                    self.assertEqual((r["tokens_input"], r["tokens_cache_read"]), (60 * turns, 40 * turns))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_oracle_sees_only_the_minimal_tools(self):
+        h = harness.AgentHarness(providers.OpenAIProvider("x"), "oracle")
+        self.assertTrue(h.sees_reference)
+        self.assertFalse(harness.AgentHarness(providers.OpenAIProvider("x"), "all").sees_reference)
+
+    def test_searcher_finds_tools_by_what_they_do(self):
+        defs = [{"name": f"{p.name}__{t.name}", "description": t.description}
+                for p in PACKAGES.values() for t in p.tools.values()]
+        s = harness.Searcher(defs)
+        self.assertEqual(s.search("mark an invoice paid")[0]["name"], "billing__invoice-mark-paid")
+        self.assertEqual(s.search("send a message")[0]["name"], "workspace__sendMessage")
+
+
+if __name__ == "__main__":
+    unittest.main()
