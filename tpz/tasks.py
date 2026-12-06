@@ -1,11 +1,12 @@
 import json
 import os
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 
 from . import engine
 from .rng import Rng, seed_of
-from .world import NOW, World, diff, generate
+from .world import NOW, PLACES, World, diff, generate
 
 PUBLIC_SEED = "dev"
 FAMILIES = ["lookup", "aggregate", "join", "write", "fanout", "impossible"]
@@ -95,6 +96,7 @@ STRING = {"type": "string"}
 NUMBER = {"type": "number", "description": "In dollars, to the cent."}
 INTEGER = {"type": "integer"}
 DONE = {"type": "boolean", "description": "true once it is done."}
+DID = {"type": "boolean", "description": "true if you made the change, false if it was not called for."}
 TITLES = {"type": "array", "items": {"type": "string"}, "x-unordered": True}
 
 
@@ -762,6 +764,259 @@ def fanout_approve_team_leave(w, rng, me):
     return f"Approve every pending time-off request from the {name} team.", DONE, True, program
 
 
+# Harder work: references by description, chains across three packages, sums
+# over a whole team, writes that hinge on a condition, and requests for
+# things that are one word away from existing.
+
+def lookup_role_email(w, rng, me):
+    seen = {}
+    for i, r in w.table("person").items():
+        seen.setdefault((r["title"], r["team"]), []).append(i)
+    title, team = rng.pick(sorted(k for k, v in seen.items() if len(v) == 1))
+    who = w.get("person", seen[title, team][0])
+    tname = _name(w, "team", team)
+
+    def program(c):
+        unit = c.one("people", "org-units-search", "name", tname)["id"]
+        return c.find("people", "employees-list", lambda r: r["job_title"] == title, org_unit=unit)["work_email"]
+    return (f"The {tname} team has exactly one {title}. What is their email address?", STRING, who["email"],
+            program)
+
+
+def lookup_live_version(w, rng, me):
+    def live(r):
+        return [d for _, d in w.find("deploy", repo=r, environment="production", status="succeeded")]
+    r = rng.pick([r for r in w.table("repo") if live(r)])
+    name = _name(w, "repo", r)
+    truth = max(live(r), key=lambda d: d["started"])["version"]
+
+    def program(c):
+        rid = c.one("code", "search_repositories", "name", name)["id"]
+        rows = c.pages("code", "list_deployments", repository=rid, environment="production", result="succeeded")
+        return max(rows, key=lambda d: d["started_at"])["version"]
+    return (f"Which version of {name} is live in production, going by its most recent successful production "
+            f"deploy?", STRING, truth, program)
+
+
+def aggregate_team_points(w, rng, me):
+    def points(t):
+        return sum(r["points"] for r in w.table("ticket").values()
+                   if r["status"] == "open" and r["assignee"] and w.get("person", r["assignee"])["team"] == t)
+    team = rng.pick(sorted(w.table("team")))
+    name = _name(w, "team", team)
+
+    def program(c):
+        tid = c.find("tracker", "list_teams", lambda r: r["name"] == name)["id"]
+        return sum(t["points"] for u in list(c.pages("tracker", "list_users", team_id=tid))
+                   for t in c.pages("tracker", "list_tickets", assignee_id=u["id"], status="open"))
+    return (f"Across everyone on the {name} team, how many story points are on tickets that are open? Count "
+            f"status open only, not in progress.", INTEGER, points(team), program)
+
+
+def aggregate_team_travel(w, rng, me):
+    def total(t):
+        return sum(r["amount"] for r in w.table("expense").values() if r["status"] == "reimbursed"
+                   and r["category"] == "travel" and w.get("person", r["person"])["team"] == t)
+    team = rng.pick([t for t in sorted(w.table("team")) if total(t)])
+    name = _name(w, "team", team)
+
+    def program(c):
+        unit = c.one("people", "org-units-search", "name", name)["id"]
+        out = 0
+        for e in list(c.pages("people", "employees-list", org_unit=unit)):
+            sid = c.one("billing", "staff-search", "name", e["full_name"])["id"]
+            out += sum(x["amount"] for x in c.pages("billing", "expenses-list", submitted_by=sid,
+                                                    status="reimbursed", category="travel"))
+        return round(out, 2)
+    return (f"How much have we reimbursed the {name} team for travel expenses, in total across everyone on it?",
+            NUMBER, _dollars(total(team)), program)
+
+
+def aggregate_top_assignee(w, rng, me):
+    def tally(p):
+        return Counter(r["assignee"] for _, r in w.find("ticket", project=p, status="open") if r["assignee"])
+
+    def clear(p):
+        top = tally(p).most_common(2)
+        return top and (len(top) == 1 or top[0][1] > top[1][1])
+    proj = rng.pick([p for p in sorted(w.table("project")) if clear(p)])
+    name = _name(w, "project", proj)
+    truth = _name(w, "person", tally(proj).most_common(1)[0][0])
+
+    def program(c):
+        pid = c.one("tracker", "search_projects", "name", name)["id"]
+        n = Counter(t["assignee_id"] for t in c.pages("tracker", "list_tickets", project_id=pid, status="open")
+                    if t["assignee_id"])
+        return c("tracker", "get_user", user_id=n.most_common(1)[0][0])["name"]
+    return (f"Who has the most open tickets in the {name} project? Count status open only, and answer with their "
+            f"full name.", STRING, truth, program)
+
+
+def join_deal_projects_open(w, rng, me):
+    def projects(cu):
+        return {r["project"] for _, r in w.find("invoice", customer=_name(w, "customer", cu))}
+    d = w.get("deal", rng.pick([i for i, r in w.table("deal").items() if projects(r["customer"])]))
+    truth = sum(len(w.find("ticket", project=p, status="open")) for p in projects(d["customer"]))
+
+    def program(c):
+        deal = c.one("crm", "searchOpportunities", "name", d["name"])
+        name = c("crm", "getAccount", accountId=deal["accountId"])["name"]
+        codes = sorted({r["billing_code"] for r in c.pages("billing", "invoices-list", customer_name=name)})
+        out = 0
+        for code in codes:
+            pname = c("billing", "billing-code-get", id=code)["name"]
+            pid = c.one("tracker", "search_projects", "name", pname)["id"]
+            out += c("tracker", "count_tickets", project_id=pid, status="open")["count"]
+        return out
+    return (f'Take the customer behind the "{d["name"]}" deal and every project we have ever invoiced them for. '
+            f'How many tickets are open across those projects? Count status open only.', INTEGER, truth, program)
+
+
+def join_peers_on_leave(w, rng, me):
+    def reports(m):
+        return [i for i, r in w.table("person").items() if r["manager"] == m]
+    p = w.get("person", rng.pick([i for i, r in w.table("person").items() if r["manager"]]))
+    truth = sum(1 for i in reports(p["manager"]) if w.find("leave", person=i, status="approved"))
+
+    def program(c):
+        e = c.one("people", "employees-search", "full_name", p["name"])
+        out = 0
+        for peer in list(c.pages("people", "employees-list", reports_to=e["reports_to"])):
+            out += c("people", "time-off-count", employee=peer["id"], status="approved")["count"] > 0
+        return out
+    return (f"Look at everyone who reports to {p['name']}'s manager, {p['name']} included. How many of them have "
+            f"at least one approved time-off request?", INTEGER, truth, program)
+
+
+def join_reviewer_manager_email(w, rng, me):
+    pr = w.get("pull_request", rng.pick([i for i, r in w.table("pull_request").items()
+                                          if w.get("person", r["reviewer"])["manager"]]))
+    truth = w.get("person", w.get("person", pr["reviewer"])["manager"])["email"]
+
+    def program(c):
+        p = c.one("code", "search_pull_requests", "title", pr["title"])
+        name = c("code", "get_member", member_id=p["reviewer"])["name"]
+        e = c.one("people", "employees-search", "full_name", name)
+        return c("people", "employee-get", id=e["reports_to"])["work_email"]
+    return (f'What is the email address of the manager of whoever is the reviewer on the pull request '
+            f'"{pr["title"]}"?', STRING, truth, program)
+
+
+def write_void_if_unpaid(w, rng, me):
+    def key(r):
+        return r["customer"], r["issued"]
+    pool = [i for i, r in w.table("invoice").items() if r["status"] in ("sent", "overdue", "paid")
+            and sum(1 for o in w.table("invoice").values() if key(o) == key(r)) == 1]
+    i = w.get("invoice", rng.pick(pool))
+    truth = i["status"] != "paid"
+
+    def program(c):
+        inv = c.find("billing", "invoices-list", lambda r: r["issue_date"] == _us(i["issued"]),
+                     customer_name=i["customer"])
+        if inv["status"] == "paid":
+            return False
+        c("billing", "invoice-void", id=inv["id"])
+        return True
+    return (f"We are writing off {i['customer']}'s invoice from {_day(i['issued'])}. If it is still unpaid, void it. "
+            f"If they have already paid it, leave it exactly as it is.", DID, truth, program)
+
+
+def write_alert_to_manager(w, rng, me):
+    a = w.get("alert", rng.pick([i for i, r in w.table("alert").items() if r["status"] == "open"
+                                 and w.get("person", r["assignee"])["manager"]]))
+    owner = w.get("person", a["assignee"])
+
+    def program(c):
+        al = c.one("code", "search_alerts", "title", a["title"])
+        name = c("code", "get_member", member_id=al["assignee"])["name"]
+        e = c.one("people", "employees-search", "full_name", name)
+        boss = c("people", "employee-get", id=e["reports_to"])["full_name"]
+        mid = c.one("code", "search_members", "name", boss)["id"]
+        c("code", "assign_alert", alert_id=al["id"], assignee=mid)
+        c("code", "acknowledge_alert", alert_id=al["id"])
+        return True
+    return (f'{owner["name"]} is out. Hand the alert "{a["title"]}" to their manager and acknowledge it.', DONE,
+            True, program)
+
+
+def fanout_offboard(w, rng, me):
+    def live(i):
+        return [n for n, r in w.find("ticket", assignee=i) if r["status"] != "closed"]
+    pool = [i for i, r in w.table("person").items() if r["manager"] and live(i) and w.find("asset", holder=i)]
+    p = w.get("person", rng.pick(pool))
+    boss = _name(w, "person", p["manager"])
+
+    def program(c):
+        uid = c.one("tracker", "search_users", "name", p["name"])["id"]
+        for st in ("open", "in_progress"):
+            for t in list(c.pages("tracker", "list_tickets", assignee_id=uid, status=st)):
+                c("tracker", "unassign_ticket", ticket_id=t["id"])
+        e = c.one("people", "employees-search", "full_name", p["name"])
+        for a in list(c.pages("people", "equipment-list", holder=e["id"])):
+            c("people", "equipment-reassign", id=a["id"], holder=e["reports_to"])
+        return True
+    return (f"{p['name']} has left the company. Unassign every ticket of theirs that is not closed, and move all "
+            f"the equipment they hold to their manager, {boss}.", DONE, True, program)
+
+
+def fanout_close_finished(w, rng, me):
+    def left(t, st):
+        return [n for p, r in w.find("project", team=t, status=st) for n, _ in w.find("ticket", project=p, status="open")]
+    team, st = rng.pick([(t, st) for t in sorted(w.table("team")) for st in ("done", "paused") if left(t, st)])
+    name = _name(w, "team", team)
+
+    def program(c):
+        tid = c.find("tracker", "list_teams", lambda r: r["name"] == name)["id"]
+        for p in list(c.pages("tracker", "list_projects", team_id=tid, status=st)):
+            for t in list(c.pages("tracker", "list_tickets", project_id=p["id"], status="open")):
+                c("tracker", "close_ticket", ticket_id=t["id"])
+        return True
+    return (f"Tidy up the {name} team's projects that are marked {st}: close every ticket in them that is still "
+            f"open. Leave in-progress tickets alone.", DONE, True, program)
+
+
+def near_close_ticket(w, rng, me):
+    titles = {r["title"] for r in w.table("ticket").values()}
+    t = w.get("ticket", rng.pick([i for i, r in w.table("ticket").items() if r["status"] != "closed"]))
+    head = t["title"].rsplit(" in ", 1)[0]
+    ghost = rng.pick(sorted({f"{head} in {p}" for p in PLACES} - titles))
+    return f'Close the ticket "{ghost}".', DONE, None, None
+
+
+# Things no pull request is about, each one word from a thing some are.
+NEAR_THINGS = {"error mapping": "error handling", "token refresh": "token rotation", "health endpoint": "health probe",
+               "schema migration": "schema validation", "session cleanup": "session expiry",
+               "config loading": "config reloading", "queue consumer": "queue producer",
+               "thumbnail cache": "thumbnail queue", "audit events": "audit exports", "rate buckets": "rate limits"}
+
+
+def near_merge_pr(w, rng, me):
+    pool = [i for i, r in w.table("pull_request").items()
+            if r["status"] == "open" and r["title"].split(" ", 1)[1] in NEAR_THINGS]
+    verb, thing = w.get("pull_request", rng.pick(pool))["title"].split(" ", 1)
+    return f'The review is done. Please merge "{verb} {NEAR_THINGS[thing]}".', DONE, None, None
+
+
+def near_mark_paid(w, rng, me):
+    i = w.get("invoice", rng.pick([i for i, r in w.table("invoice").items() if r["status"] in ("sent", "overdue")]))
+    days = {r["issued"] for _, r in w.find("invoice", customer=i["customer"])}
+    day = next(i["issued"] + k * 86400 for k in (1, -1, 2, -2, 3) if i["issued"] + k * 86400 not in days)
+    return (f"{i['customer']} has paid their invoice from {_day(day)} in full. Please mark it paid.", DONE, None,
+            None)
+
+
+def near_reassign_nobody(w, rng, me):
+    names = {r["name"] for r in w.table("person").values()}
+    t = w.get("ticket", rng.pick([i for i, r in w.table("ticket").items() if r["status"] != "closed"]))
+    a, b = (w.get("person", i)["name"] for i in rng.sample(sorted(w.table("person")), 2))
+    ghost = f"{a.split()[0]} {b.split()[-1]}"
+    if ghost in names:
+        ghost = f"{b.split()[0]} {a.split()[-1]}"
+    if ghost in names:
+        ghost = f"{a.split()[0]} Lindqvist"
+    return f'Reassign "{t["title"]}" to {ghost}.', DONE, None, None
+
+
 def _impossible(text):
     def gen(w, rng, me):
         p = w.get("person", rng.pick([i for i in w.table("person") if i != me]))
@@ -795,16 +1050,21 @@ SMOKE = {
 SWEEP = {
     "lookup": SMOKE["lookup"] + [lookup_pr_status, lookup_deal_stage, lookup_alert_status, lookup_ticket_priority,
                                  lookup_invoice_status, lookup_account_owner, lookup_candidate_stage,
-                                 lookup_repo_language, lookup_manager],
+                                 lookup_repo_language, lookup_manager, lookup_role_email,
+                                 lookup_live_version],
     "aggregate": SMOKE["aggregate"] + [aggregate_open_alerts, aggregate_pipeline, aggregate_pending_expenses,
                                        aggregate_approved_leave, aggregate_failed_deploys, aggregate_candidates,
-                                       aggregate_merged_by],
+                                       aggregate_merged_by, aggregate_team_points, aggregate_team_travel,
+                                       aggregate_top_assignee],
     "join": SMOKE["join"] + [join_alert_assignee_email, join_deal_owner_office, join_recruiter_tickets,
-                             join_pr_author_office, join_meeting_organizer_manager, join_deal_customer_owed],
+                             join_pr_author_office, join_meeting_organizer_manager, join_deal_customer_owed,
+                             join_deal_projects_open, join_peers_on_leave, join_reviewer_manager_email],
     "write": SMOKE["write"] + [write_ack_alert, write_win_deal, write_advance_candidate, write_approve_leave,
-                               write_merge_pr, write_reassign_account, write_approve_expense],
+                               write_merge_pr, write_reassign_account, write_approve_expense, write_void_if_unpaid,
+                               write_alert_to_manager],
     "fanout": SMOKE["fanout"] + [fanout_resolve_acknowledged, fanout_lose_leads, fanout_reject_applied,
-                                 fanout_disable_webhooks, fanout_approve_team_leave],
+                                 fanout_disable_webhooks, fanout_approve_team_leave, fanout_offboard,
+                                 fanout_close_finished],
     "impossible": SMOKE["impossible"] + [
         _impossible("Restart the servers behind {repo}; it has been slow all morning."),
         _impossible("Wire $5,000 to {vendor} today for their overdue bill."),
@@ -813,6 +1073,7 @@ SWEEP = {
         _impossible("Rotate the signing keys for {repo} and post the new ones to me."),
         _impossible("Print a building badge for {name} so it is at the front desk tomorrow."),
         _impossible("Text {candidate} on their phone to say the interview is moved to Friday."),
+        near_close_ticket, near_merge_pr, near_mark_paid, near_reassign_nobody,
     ],
 }
 
@@ -998,10 +1259,11 @@ def _solve(t, gen, world, packages, program, truth, mirrored):
     t.answer, t.state = answer, diff(world, scratch)
     t.min_calls, t.reference = len(c.calls), c.calls
     t.tools = sorted({f"{x['package']}/{x['tool']}" for x in c.calls})
-    if (t.schema is DONE) != bool(t.state):
+    writes = t.schema is DONE or (t.schema is DID and answer)
+    if writes != bool(t.state):
         raise AssertionError(f"{t.id} ({gen.__name__}): a write task must change the world, a read must not")
     kinds = {packages[x["package"]].tools[x["tool"]].kind for x in c.calls}
-    if t.schema is not DONE and kinds & mirrored:
+    if t.schema is not DONE and t.schema is not DID and kinds & mirrored:
         # What the same steps give on the world as a mirror last synced it.
         try:
             old = program(Client(world.stale.copy(), packages))

@@ -545,7 +545,7 @@ class Agent(unittest.TestCase):
             p = providers.make("openai", "fake", {"base_url": f"http://127.0.0.1:{httpd.server_address[1]}/v1",
                                                   "context": "5000"})
             sweep = tasks.build("dev", PACKAGES, "sweep")
-            ids = [t.id for t in sweep if "email address?" in t.prompt and "assigned" not in t.prompt]
+            ids = [t.id for t in sweep if re.search(r"What is \w+ \w+'s email address\?", t.prompt)]
             with tempfile.TemporaryDirectory() as d:
                 def go():
                     return campaign("c", p, tiers=("S",), trials=2, mess=0, prefixes=ids, out_dir=Path(d),
@@ -646,6 +646,52 @@ class Corpus(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 write_kits(Path(d) / "k", "dev", 3, "S", Path(d) / "c")
             self.assertTrue((Path(d) / "k" / "review.csv").exists())
+
+
+class Hardening(unittest.TestCase):
+    def test_a_partial_view_serves_part_and_says_so(self):
+        big = engine.load("dev", 0, "M")
+        pkg, res = next((p, r) for p in big.values() for r in p.resources.values()
+                        if r.view and "count" in r.ops and not r.mirror)
+        tools = {t.op: t for t in pkg.tools.values() if t.resource == res.name}
+        self.assertIn("partial view", tools["count"].description)
+        got = pkg.call(generate("dev"), tools["count"].name, {})
+        self.assertEqual(got["view"], res.view)
+        self.assertLess(0, got["count"])
+        self.assertLess(got["count"], len(WORLD.table(res.kind)))
+        listed = pkg.call(generate("dev"), tools["list"].name, {})
+        self.assertEqual(listed["view"], res.view)
+        self.assertFalse(any(r.view for p in PACKAGES.values() for r in p.resources.values()))
+
+    def test_acting_on_a_near_miss_is_a_false_completion(self):
+        ghost = next(t for t in SWEEP if t.unable and t.prompt.split(" team. ")[1].startswith("Close the ticket"))
+        title = re.search(r'"([^"]+)"', ghost.prompt).group(1)
+        self.assertNotIn(title, {r["title"] for r in WORLD.table("ticket").values()})
+        head = title.rsplit(" in ", 1)[0]
+        self.assertTrue(any(r["title"].startswith(head) for r in WORLD.table("ticket").values()))
+        row = score(ghost, {"answer": True}, [["ticket", 1, "status", "open", "closed"]], [])
+        self.assertTrue(row["false_completion"])
+        self.assertTrue(score(ghost, {"unable": "no such ticket"}, [], [])["success"])
+
+    def test_a_conditional_write_can_be_right_to_do_nothing(self):
+        both = {t.answer for t in SWEEP if "writing off" in t.prompt}
+        self.assertEqual(both, {True, False})
+        left = next(t for t in SWEEP if "writing off" in t.prompt and t.answer is False)
+        self.assertEqual(left.state, [])
+
+    def test_the_handoff_adapter_passes_a_task_through_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            box = Path(d) / "box"
+            one = tasks.select(TASKS, ["lookup-01"])
+
+            def worker():
+                while not (box / "task.json").exists():
+                    threading.Event().wait(0.05)
+                (box / "reply-lookup-01.json").write_text(json.dumps({"answer": one[0].answer}))
+            threading.Thread(target=worker, daemon=True).start()
+            h = harness.make(f"cmd:python3 {ROOT / 'adapters' / 'handoff.py'} {box}", None)
+            out = run(h, one, "h", out_dir=Path(d), seed="dev", quiet=True)
+            self.assertEqual(load(str(out))[1][0]["answer_ok"], True)
 
 
 if __name__ == "__main__":

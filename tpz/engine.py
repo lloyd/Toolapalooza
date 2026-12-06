@@ -5,6 +5,7 @@ import json
 import re
 import tomllib
 from dataclasses import dataclass, field
+from functools import lru_cache
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -24,7 +25,7 @@ OPS = ("list", "get", "search", "count", "create", "update", "delete")
 READ_OPS = ("list", "get", "search", "count")
 SPEC_KEYS = {"format", "name", "title", "description", "tier", "style", "mess", "resources"}
 RESOURCE_KEYS = {"kind", "names", "noun", "plural", "fields", "ops", "filters", "search", "required", "writable", "defaults",
-                 "actions", "describe", "verbs", "mirror"}
+                 "actions", "describe", "verbs", "mirror", "view"}
 
 # Planted defects and the share of tools each reaches at mess 3; the dial
 # scales them linearly. The description and schema shares are the rates
@@ -95,6 +96,15 @@ class Resource:
     verbs: dict
     mirror: bool
     names: dict
+    view: str = ""
+
+
+VIEW_SHARE = 0.4
+
+
+@lru_cache(maxsize=None)
+def _in_view(res_view: str, kind: str, n: int) -> bool:
+    return Rng("view", res_view, kind, n).chance(VIEW_SHARE)
 
 
 class Package:
@@ -235,7 +245,7 @@ class Package:
         return Resource(name, kind, noun, r.get("plural", noun + "s"), fields, ops,
                         r.get("filters", []), r.get("search", []), r.get("required", []),
                         r.get("writable", list(fields)), r.get("defaults", {}), r.get("actions", []),
-                        r.get("describe", {}), r.get("verbs", {}), mirror, r.get("names", {}))
+                        r.get("describe", {}), r.get("verbs", {}), mirror, r.get("names", {}), r.get("view", ""))
 
     def name_for(self, verb: str, noun: str) -> str:
         words = verb.split("_") + noun.split("_")
@@ -275,6 +285,8 @@ class Package:
             if op == "create":
                 required += [res.fields[f] for f in res.required]
         text = res.describe.get(op) or self._describe(res, op)
+        if res.view:
+            text += f" A partial view: {res.view} records only."
         name = res.names.get(op) or self.name_for(res.verbs.get(op, op), noun)
         return Tool(name, text, _object(props, required), op, res.kind, mirror=res.mirror, resource=res.name)
 
@@ -482,7 +494,7 @@ class Package:
             return self._list(world, res, args, tool.op == "search", tool.page_cap)
         if tool.op == "count":
             match = self._fields(world, res, args, res.filters)
-            return {"count": len(self._match(world, res, match))}
+            return {"count": len(self._match(world, res, match))} | ({"view": res.view} if res.view else {})
         if tool.op == "create":
             record = {f: None for f in SCHEMA[res.kind]}
             for f, v in res.defaults.items():
@@ -508,7 +520,7 @@ class Package:
         raw = args[self.id_param(res)]
         n = self.decode_id(world, res.kind, raw)
         record = world.get(res.kind, n)
-        if record is None:
+        if record is None or (res.view and not _in_view(res.view, res.kind, n)):
             raise ToolError("not_found", f"no {res.noun} {raw!r}")
         return n, record
 
@@ -517,9 +529,15 @@ class Package:
 
     def _match(self, world, res, match) -> list:
         return [(n, r) for n, r in sorted(world.table(res.kind).items())
-                if all(r.get(f) == v or (isinstance(r.get(f), list) and v in r[f]) for f, v in match.items())]
+                if (not res.view or _in_view(res.view, res.kind, n)) and all(r.get(f) == v or (isinstance(r.get(f), list) and v in r[f]) for f, v in match.items())]
 
     def _list(self, world, res, args, search: bool, cap: int | None) -> dict:
+        out = self._rows(world, res, args, search, cap)
+        if res.view:
+            out["view"] = res.view
+        return out
+
+    def _rows(self, world, res, args, search: bool, cap: int | None) -> dict:
         match = self._fields(world, res, args, res.filters)
         rows = self._match(world, res, match)
         if search:

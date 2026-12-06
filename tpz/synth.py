@@ -35,13 +35,13 @@ NOUNS = {
     "asset": ["asset", "device", "hardware_item", "machine", "laptop_record"],
 }
 
-QUALIFIERS = ["", "archived", "shared", "team", "org", "global", "legacy", "external", "internal", "draft",
-              "pending", "starred", "recent", "assigned", "watched", "linked", "related", "default", "custom",
+QUALIFIERS = ["", "archived", "shared", "team", "org", "global", "legacy", "external", "internal", "nightly",
+              "weekly", "starred", "recent", "assigned", "watched", "linked", "related", "default", "custom",
               "scheduled", "template", "imported", "exported", "public", "private", "my", "regional", "audit",
               "admin", "bulk", "batch", "tracked", "sandbox", "staging", "primary", "secondary", "child", "parent",
-              "workspace", "personal", "favorite", "pinned", "flagged", "reviewed", "approved", "open", "closed",
+              "workspace", "personal", "favorite", "pinned", "flagged", "reviewed", "verified", "offline", "sponsored",
               "beta", "classic", "enterprise", "partner", "vendor", "customer", "inbound", "outbound", "queued",
-              "synced", "mirrored", "historical", "upcoming", "overdue", "escalated", "priority", "routed",
+              "synced", "mirrored", "historical", "upcoming", "quarterly", "escalated", "priority", "routed",
               "federated", "delegated", "local", "remote", "cached", "snapshot", "versioned", "annotated"]
 
 # Real descriptions have a long tail (a tenth of them run past 70 words), and
@@ -126,6 +126,17 @@ AREAS = [
     ("Hub", "One API for the whole business.", list(SCHEMA)),
     ("Portal", "The intranet portal.", ["document", "person", "event", "message", "team", "room"]),
 ]
+
+# Qualifiers that promise a part of the whole. A resource named with one
+# serves a fixed share of the records, as a real `archived_` or `sandbox_`
+# endpoint would: the catalog grows by tools that look right and are not.
+# None reads as a status, which would be a lie about the records it holds.
+VIEWS = {"archived", "legacy", "external", "internal", "nightly", "weekly", "starred", "recent", "assigned",
+         "watched", "scheduled", "template", "imported", "exported", "public", "private", "my", "regional",
+         "sandbox", "staging", "secondary", "child", "personal", "favorite", "pinned", "flagged", "reviewed",
+         "verified", "offline", "sponsored", "beta", "partner", "vendor", "customer", "inbound", "outbound",
+         "queued", "historical", "upcoming", "quarterly", "escalated", "priority", "routed", "federated",
+         "delegated", "local", "remote", "cached", "snapshot", "versioned", "annotated"}
 
 # Tier M: 14 packages of about 190 tools. Tier L adds 3 of about 4,000, 12 of
 # about 800 and 25 more of about 200: a long tail, as in real catalogs.
@@ -231,6 +242,11 @@ def specs() -> tuple:
                 continue
             nouns.add(noun)
             res = _resource(r, kind, noun, title, style["naming"], r.chance(0.08))
+            if q in VIEWS:
+                res["view"] = q
+                # A record made through a view might fall outside it and vanish from its maker.
+                res["ops"] = [op for op in res["ops"] if op != "create"]
+                res.pop("required", None)
             resources[noun] = res
             n += _count(res)
         out.append({"format": 1, "tier": tier, "name": brand, "title": title, "description": about,
