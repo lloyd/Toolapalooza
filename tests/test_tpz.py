@@ -244,6 +244,71 @@ class Streams(unittest.TestCase):
             run(harness.ReferenceHarness(), TASKS[:1], "p", out_dir=Path(d), quiet=True, track="persistent")
 
 
+class Scale(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tiers = {t: engine.load("dev", 3, t) for t in engine.TIERS}
+
+    def test_sizes_and_the_long_tail(self):
+        sizes = {t: (len(p), sum(len(x.tools) for x in p.values())) for t, p in self.tiers.items()}
+        self.assertEqual([n for n, _ in sizes.values()], [6, 20, 60])
+        self.assertTrue(2700 <= sizes["M"][1] <= 3300 and 27000 <= sizes["L"][1] <= 33000, sizes)
+        big = sorted((len(p.tools) for p in self.tiers["L"].values()), reverse=True)
+        self.assertTrue(all(b > 3000 for b in big[:3]) and all(b < 1000 for b in big[15:]), big[:16])
+
+    def test_tiers_nest(self):
+        for small, large in (("S", "M"), ("M", "L")):
+            for name, p in self.tiers[small].items():
+                q = self.tiers[large][name]
+                self.assertEqual([t.definition() for t in p.tools.values()],
+                                 [t.definition() for t in q.tools.values()], name)
+
+    def test_the_sweep_is_the_same_at_every_tier(self):
+        big = tasks.build("dev", self.tiers["L"], "sweep")
+        self.assertEqual([(t.prompt, t.answer, t.tools, t.min_calls) for t in big],
+                         [(t.prompt, t.answer, t.tools, t.min_calls) for t in SWEEP])
+        names = set(self.tiers["L"])
+        for t in big:
+            self.assertFalse(set(re.findall(r"[\w-]+", re.sub(r'"[^"]*"', "", t.prompt))) & names, t.id)
+
+    def test_synthesized_tools_work(self):
+        w = WORLD.copy()
+        for p in list(self.tiers["L"].values())[6::9]:
+            for t in list(p.tools.values())[:40]:
+                if t.op == "list" and not t.v1:
+                    out = p.call(w, t.name, {})
+                    self.assertIsInstance(out, dict, t.name)
+
+    def test_specs_round_trip_through_toml(self):
+        import tomllib
+
+        from tpz import specio, synth
+        for spec in synth.specs()[:20]:
+            self.assertEqual(tomllib.loads(specio.dumps(spec)), spec)
+
+    def test_importing_an_openapi_document(self):
+        from tpz import importer
+        doc = json.loads((ROOT / "tests" / "sample_openapi.json").read_text())
+        spec, skipped = importer.convert(doc, "quill")
+        p = engine.Package(spec)
+        self.assertIn("issues_listForProject", p.tools)
+        self.assertNotIn("Fabrikam", json.dumps(spec))
+        self.assertEqual(len(skipped), 2)
+        w = WORLD.copy()
+        first = p.call(w, "issues_listForProject", {"state": "open"})["items"][0]
+        self.assertEqual(p.call(w, "issues_close", {"issue_id": first["id"]})["state"], "closed")
+
+    def test_tools_list_pages(self):
+        from tpz.server import TOOLS_PAGE
+        big = max(self.tiers["L"].values(), key=lambda p: len(p.tools))
+        backend = Backend(WORLD, self.tiers["L"])
+        with Server(backend) as s:
+            backend.open("t")
+            got = Mcp(f"{s.url}/t/t/mcp/{big.name}").tools()
+        self.assertGreater(len(got), TOOLS_PAGE)
+        self.assertEqual([t["name"] for t in got], list(big.tools))
+
+
 class Scoring(unittest.TestCase):
     def test_matches(self):
         self.assertTrue(matches({"type": "number"}, 12.5, 12.504))

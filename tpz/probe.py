@@ -1,3 +1,6 @@
+import math
+from collections import Counter
+
 from . import engine
 from .harness import Searcher
 from .tasks import build
@@ -32,3 +35,28 @@ def probe(seed: str, messes=(0, 1, 2, 3), tier: str = "S", task_set: str = "swee
         r = recall(seed, m, tier, task_set)
         lines.append(f"| {m} | {r['tools']} | " + " | ".join(f"{100 * r[k]:.1f}%" for k in KS) + " |")
     return "\n".join(lines) + "\n"
+
+
+def usage(seed: str, mess: int = 3, tier: str = "S", task_set: str = "streams") -> str:
+    """How concentrated the reference programs' calls are across the catalog.
+    The design targets 80% of calls on 2% of tools: without skew there is
+    nothing for a harness that reshapes its surface to find."""
+    packages = engine.load(seed, mess, tier)
+    total = sum(len(p.tools) for p in packages.values())
+    calls = Counter(f"{c['package']}/{c['tool']}" for t in build(seed, packages, task_set) for c in t.reference)
+    n = sum(calls.values())
+    counts = [c for _, c in calls.most_common()]
+    top = max(1, math.ceil(0.02 * total))
+    xs = [math.log(i + 1) for i in range(len(counts))]
+    ys = [math.log(c) for c in counts]
+    mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+    slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / max(sum((x - mx) ** 2 for x in xs), 1e-9)
+    return "\n".join([
+        f"Reference calls on the {task_set} set, tier {tier}, mess {mess}", "",
+        "| Measure | Value |", "|---|---|",
+        f"| Tools in the catalog | {total} |",
+        f"| Tools any reference calls | {len(calls)} ({100 * len(calls) / total:.1f}%) |",
+        f"| Calls | {n} |",
+        f"| Calls on the top 2% of tools ({top}) | {100 * sum(counts[:top]) / n:.1f}% |",
+        f"| Zipf exponent (log-log slope of calls by rank) | {-slope:.2f} |",
+    ]) + "\n"
