@@ -27,10 +27,12 @@ RESOURCE_KEYS = {"kind", "names", "noun", "plural", "fields", "ops", "filters", 
                  "actions", "describe", "verbs", "mirror"}
 
 # Planted defects and the share of tools each reaches at mess 3; the dial
-# scales them linearly. Starting proposals, to be replaced by rates measured
-# on real catalogs. Twins are mirror resources, present with this chance each.
-MESS = {"missing_description": 0.15, "autogen_description": 0.25, "twins": 1.0, "versions": 0.05,
-        "wrong_description": 0.01, "undocumented_paging": 0.20, "bloated_schema": 0.05}
+# scales them linearly. The description and schema shares are the rates
+# `tpz corpus measure` finds in real API descriptions; the rest cannot be read
+# off a spec and are the design's proposals. Twins are mirror resources,
+# present with this chance each.
+MESS = {"missing_description": 0.19, "autogen_description": 0.15, "twins": 1.0, "versions": 0.05,
+        "wrong_description": 0.01, "undocumented_paging": 0.20, "bloated_schema": 0.03}
 
 # Optional parameters a bloated schema accepts and ignores, as real APIs do.
 BLOAT = [("include_archived", "boolean"), ("locale", "string"), ("fields", "string"), ("expand", "string"),

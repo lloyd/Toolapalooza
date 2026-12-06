@@ -44,6 +44,17 @@ QUALIFIERS = ["", "archived", "shared", "team", "org", "global", "legacy", "exte
               "synced", "mirrored", "historical", "upcoming", "overdue", "escalated", "priority", "routed",
               "federated", "delegated", "local", "remote", "cached", "snapshot", "versioned", "annotated"]
 
+# Real descriptions have a long tail (a tenth of them run past 70 words), and
+# most of the extra length says nothing a caller can act on. These say only
+# things that are true of every package.
+NOTE_TEXT = ["Requires an authenticated caller.", "Part of the {title} public API.",
+             "Access is limited to what the calling user is permitted to see.",
+             "See the {title} developer guide for field definitions.",
+             "Use this when you need {plural} from {title}."]
+LONG_TEXT = ("{title} exposes {plural} as first-class objects. Each {noun} has a stable identifier that does not "
+             "change over its lifetime and can be used to refer to it from other objects. Clients should treat "
+             "identifiers as opaque strings, should not rely on the order of fields in a response, and should ignore "
+             "fields they do not recognise, so that additions to the API do not break them.")
 LIST_TEXT = ["Returns {plural} visible to the caller.", "Retrieve a paginated collection of {plural}.",
              "Fetch {plural} in {title}.", "Lists all {plural} the current user can see.",
              "Enumerate {plural}, newest last.", "Get {plural}. Supports filtering.", "{Plural} index."]
@@ -151,9 +162,13 @@ def _resource(rng, kind, noun, title, naming, mirror) -> dict:
             continue
         if rng.chance(p):
             ops.append(op)
-    plural = noun + ("es" if noun.endswith(("s", "x", "ch", "sh")) else "s")
+    plural = noun[:-1] + "ies" if noun.endswith("y") and noun[-2] not in "aeiou" else \
+        noun + ("es" if noun.endswith(("s", "x", "ch", "sh")) else "s")
+    # Drawn apart from rng, so tuning the wording leaves each package's shape alone.
+    extra = Rng("synth-tune", title, noun)
+    rng.sample(pickable, min(len(pickable), rng.between(0, 3)))  # keeps the draws where they were
     r = {"kind": kind, "noun": noun, "plural": plural, "fields": fields, "ops": ops,
-         "filters": rng.sample(pickable, min(len(pickable), rng.between(0, 3)))}
+         "filters": [f for f in pickable if extra.chance(0.8)]}
     if "search" in ops:
         r["search"] = strs
     if mirror:
@@ -167,6 +182,10 @@ def _resource(rng, kind, noun, title, naming, mirror) -> dict:
                      ("delete", DELETE_TEXT)):
         if op in ops and rng.chance(0.5):
             describe[op] = rng.pick(pool).format(**words)
+            if extra.chance(0.1):
+                describe[op] += " " + LONG_TEXT.format(**words)
+            elif extra.chance(0.33):
+                describe[op] += " " + extra.pick(NOTE_TEXT).format(**words)
     if describe:
         r["describe"] = describe
     enums = [f for f in keep if schema[f].startswith("enum:")]

@@ -21,7 +21,7 @@ def _label(spec: str) -> str:
 def campaign(name: str, provider=None, harnesses=(), baselines=("oracle", "naive", "search"), tiers=("S", "M", "L"),
              trials: int = 3, mess: int = 3, ablation: bool = True, learning: bool = False, prefixes=None,
              streams: int | None = None, out_dir: Path | None = None, seed: str | None = None,
-             quiet: bool = False) -> Path:
+             quiet: bool = False, paraphrases: Path | None = None) -> Path:
     """Runs everything, resuming what already finished, and writes the
     report. prefixes narrow the sweep set and streams the number of streams,
     to try a campaign small before paying for it whole."""
@@ -64,7 +64,7 @@ def campaign(name: str, provider=None, harnesses=(), baselines=("oracle", "naive
         if not quiet:
             print(f"== {run_id}", flush=True)
         run(p["factory"](), cache[key], run_id, trials if p["set"] == "sweep" else 1, runs_dir, seed, quiet=True,
-            mess=p["mess"], tier=p["tier"], task_set=p["set"], track=p["track"])
+            mess=p["mess"], tier=p["tier"], task_set=p["set"], track=p["track"], paraphrases=paraphrases)
         manifest.append({k: v for k, v in p.items() if k != "factory"} | {"run": run_id})
     root.mkdir(parents=True, exist_ok=True)
     (root / "campaign.json").write_text(json.dumps({"name": name, "seed_key": seed_key(seed),

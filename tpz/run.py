@@ -40,7 +40,7 @@ TRACKS = ("stateless", "persistent")
 
 def run(harness, tasks=None, run_id: str | None = None, trials: int = 1, out_dir: Path | None = None,
         seed: str | None = None, quiet: bool = False, mess: int = 0, tier: str = "S",
-        task_set: str = "smoke", track: str = "stateless") -> Path:
+        task_set: str = "smoke", track: str = "stateless", paraphrases: Path | None = None) -> Path:
     """Runs the tasks against the catalog for (seed, mess, tier). Tasks
     passed in must have been built against that same catalog.
 
@@ -54,6 +54,9 @@ def run(harness, tasks=None, run_id: str | None = None, trials: int = 1, out_dir
     packages = engine.load(seed, mess, tier)
     world = generate(seed)
     tasks = build(seed, packages, task_set) if tasks is None else tasks
+    if paraphrases:
+        from .paraphrase import apply
+        tasks = apply(tasks, paraphrases, seed)
     if track == "persistent" and any(t.stream is None for t in tasks):
         raise SystemExit("the persistent track runs streams: use --set streams")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -68,11 +71,12 @@ def run(harness, tasks=None, run_id: str | None = None, trials: int = 1, out_dir
             "tier": tier, "tools": sum(len(p.tools) for p in packages.values()), "commit": commit(),
             "version": __version__, "packages": _digest("".join(sorted(p.read_text() for p in
                                                                          engine.PACKAGES_DIR.glob("*.toml")))),
-            "tasks": len(tasks), "trials": trials}
+            "tasks": len(tasks), "trials": trials,
+            "paraphrases": _digest(paraphrases.read_text()) if paraphrases else None}
     meta_path = out / "meta.json"
     if kept and meta_path.exists():
         before = json.loads(meta_path.read_text())
-        for k in ("harness", "model", "seed_key", "set", "mess", "tier", "track"):
+        for k in ("harness", "model", "seed_key", "set", "mess", "tier", "track", "paraphrases"):
             if before.get(k, meta[k]) != meta[k]:
                 raise SystemExit(f"run {run_id} has {k} {before[k]!r}, not {meta[k]!r}: name a new run to change it")
     meta_path.write_text(json.dumps(meta, indent=2) + "\n")
