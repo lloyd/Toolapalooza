@@ -241,6 +241,13 @@ class AgentHarness(Harness):
         if self.mode == "oracle":
             keep = {t.replace("/", "__") for t in task["reference"]["tools"]}
             defs = [d for d in defs if d["name"] in keep]
+        if self.mode == "all":
+            # Roughly four bytes a token: enough to know when the whole
+            # catalog cannot fit, without paying a model to say so.
+            size = len(json.dumps(defs)) // 4
+            limit = getattr(self.provider, "context", 200_000)
+            if size > limit:
+                return {"error": f"the tool definitions (about {size} tokens) do not fit in {limit}"}
         final = [{"name": "answer", "description": "Give the final answer to the request.",
                   "input_schema": {"type": "object", "properties": {"answer": _model_schema(task["schema"])},
                                    "required": ["answer"]}},

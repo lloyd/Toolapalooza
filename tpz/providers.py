@@ -36,6 +36,9 @@ class Provider:
     keyword arguments, and is named as module:Class or path/file.py:Class."""
 
     name = "abstract"
+    # Tokens the model can take: the naive baseline checks its tool
+    # definitions against this. Any provider takes --opt context=N.
+    context = 200_000
 
     def __init__(self, model: str):
         self.model = model
@@ -210,6 +213,10 @@ def make(name: str, model: str | None, opts: dict | None = None) -> Provider:
     if cls is None:
         raise SystemExit(f"unknown provider {name!r}; choose from {', '.join(PROVIDERS)} or give module:Class")
     kw = dict(opts or {})
+    context = kw.pop("context", None)
     if model:
         kw["model"] = model
-    return cls(**kw)
+    p = cls(**kw)
+    if context:
+        p.context = int(context)
+    return p
