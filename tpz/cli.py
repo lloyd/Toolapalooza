@@ -80,21 +80,21 @@ def cmd_serve(a):
 
 
 def cmd_run(a):
-    from .analysis import load, report
+    from .analysis import installs, load, report
     from .harness import make
     from .run import run
     harness = make(a.harness, _provider(a), a.tools, a.model)
-    out = run(harness, _tasks(a), a.run, a.trials, mess=a.mess, tier=a.tier, task_set=a.set)
+    out = run(harness, _tasks(a), a.run, a.trials, mess=a.mess, tier=a.tier, task_set=a.set, track=a.track)
     print()
-    print(report(*load(str(out)), base=load(a.base) if a.base else None))
+    print(report(*load(str(out)), base=load(a.base) if a.base else None, install=installs(str(out))))
     print(f"rows: {out / 'rows.jsonl'}")
 
 
 def cmd_score(a):
-    from .analysis import load, report
+    from .analysis import installs, load, report
     base = load(a.base) if a.base else None
     for r in a.runs:
-        print(report(*load(r), base=base))
+        print(report(*load(r), base=base, install=installs(r)))
 
 
 def cmd_compare(a):
@@ -117,7 +117,7 @@ def main(argv=None):
         s.add_argument("--tier", default="S", choices=engine.TIERS, help="catalog size tier (default S)")
         if sets:
             s.add_argument("--set", default="sweep", choices=sorted(T.SETS),
-                           help="task set: sweep (200 tasks, default) or smoke (30)")
+                           help="task set: sweep (200 tasks, default), smoke (30) or streams (20 streams of 50)")
 
     s = sub.add_parser("doctor", help="check this machine can run everything")
     provider_args(s)
@@ -150,7 +150,10 @@ def main(argv=None):
     s.set_defaults(fn=cmd_serve)
 
     s = sub.add_parser("run", help="run a harness on the tasks and score it")
-    s.add_argument("--harness", default="reference", help="reference, agent, cmd:<command> or module:Class")
+    s.add_argument("--harness", default="reference",
+                   help="reference, learner, agent, cmd:<command> or module:Class")
+    s.add_argument("--track", default="stateless", choices=("stateless", "persistent"),
+                   help="persistent keeps the harness across each stream (needs --set streams)")
     s.add_argument("--tools", default="all", help="for --harness agent: all, oracle or search")
     s.add_argument("--tasks", help="comma-separated id prefixes")
     s.add_argument("--trials", type=int, default=1)

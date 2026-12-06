@@ -103,13 +103,67 @@ def token_resistance(rows: list[dict], base: list[dict]) -> list[float]:
 BASE_KEYS = ("seed_key", "set", "mess", "tier", "model")
 
 
+def learning_gain(rows: list[dict]) -> list[float]:
+    """Per stream, skeleton and trial: 1 minus the median token cost of
+    occurrences 4 and 5 over occurrence 1, where all three succeeded."""
+    occ = defaultdict(dict)
+    for r in rows:
+        if r.get("occurrence") and r["ended"] != "harness_error" and r["success"] and _tokens(r):
+            occ[(r["stream"], r["skeleton"], r["trial"])][r["occurrence"]] = _tokens(r)
+    return [1 - median([o[4], o[5]]) / o[1] for _, o in sorted(occ.items()) if {1, 4, 5} <= o.keys()]
+
+
+def drift_recovery(rows: list[dict]) -> dict | None:
+    """The drift skeleton before the drift (occurrences 1 to 3) and after (4 and 5)."""
+    d = [r for r in rows if r.get("drifts") and r["ended"] != "harness_error"]
+    if not d:
+        return None
+    out = {}
+    for side, keep in (("before", lambda r: not r["after_drift"]), ("after", lambda r: r["after_drift"])):
+        rs = [r for r in d if keep(r)]
+        ok = [r for r in rs if r["success"]]
+        out[side] = {"success": sum(r["success"] for r in rs) / len(rs) if rs else None,
+                     "tokens": median([_tokens(r) for r in ok]), "calls": median([r["calls"] for r in ok])}
+    return out
+
+
+def installs(source: str) -> list[dict]:
+    p = Path(source)
+    if not p.exists():
+        p = Path.cwd() / "out" / "runs" / source
+    p = (p if p.is_dir() else p.parent) / "install.jsonl"
+    return [json.loads(line) for line in p.read_text().splitlines() if line.strip()] if p.exists() else []
+
+
+def _stream_lines(rows, install) -> list[str]:
+    if not any(r.get("occurrence") for r in rows):
+        return []
+    gains = learning_gain(rows)
+    lo, hi = bootstrap(gains)
+    lines = ["", "| Streams | Value |", "|---|---|",
+             f"| Learning gain, mean | {_f(sum(gains) / len(gains))} (95% CI {_f(lo)} to {_f(hi)}), median "
+             f"{_f(median(gains))}, over {len(gains)} recurring skeletons |" if gains
+             else "| Learning gain | - (needs token counts) |"]
+    dr = drift_recovery(rows)
+    if dr:
+        b, a = dr["before"], dr["after"]
+        lines += [f"| Drift recovery, success | {_f(b['success'], pct=True)} before, {_f(a['success'], pct=True)} after |",
+                  f"| Drift recovery, median tokens | {_f(b['tokens'], 0)} before, {_f(a['tokens'], 0)} after |",
+                  f"| Drift recovery, median calls | {_f(b['calls'], 1)} before, {_f(a['calls'], 1)} after |"]
+    if install:
+        n = len(install)
+        lines += [f"| Install cost per stream | {sum(i['calls'] for i in install) / n:.1f} calls, "
+                  f"{sum(i['tokens'] for i in install) / n:.0f} tokens |"]
+    return lines
+
+
 def _f(x, digits=2, pct=False):
     if x is None:
         return "-"
     return f"{100 * x:.0f}%" if pct else f"{x:.{digits}f}"
 
 
-def report(meta: dict, rows: list[dict], base: tuple[dict, list] | None = None) -> str:
+def report(meta: dict, rows: list[dict], base: tuple[dict, list] | None = None, install: list | None = None) -> str:
     s = summary(rows)
     lo, hi = s["success_ci"]
     lines = [f"# {meta.get('run')}", "",
@@ -136,6 +190,7 @@ def report(meta: dict, rows: list[dict], base: tuple[dict, list] | None = None) 
              "| Family | Tasks | Success | Call resistance, median |", "|---|---|---|---|"]
     for fam, f in s["families"].items():
         lines.append(f"| {fam} | {f['tasks']} | {_f(f['success'], pct=True)} | {_f(f['call_resistance_median'])} |")
+    lines += _stream_lines(rows, install)
     failed = sorted({r["task"] for r in rows if not r["success"]})
     if failed:
         lines += ["", "Failed: " + ", ".join(failed)]
@@ -169,8 +224,10 @@ def compare(a: tuple[dict, list], b: tuple[dict, list]) -> str:
     elif hi < 0:
         verdict = f"{ma.get('run')} is better"
     ta, tb = summary(ra), summary(rb)
+    tracks = {ma.get("track", "stateless"), mb.get("track", "stateless")}
+    title = f"# {mb.get('run')} vs {ma.get('run')}" + (" (persistence delta)" if len(tracks) == 2 else "")
     return "\n".join([
-        f"# {mb.get('run')} vs {ma.get('run')}", "",
+        title, "",
         f"Success difference {mean:+.3f} (95% CI {lo:+.3f} to {hi:+.3f}) over {len(shared)} shared tasks: {verdict}.",
         "", "| | " + str(ma.get("run")) + " | " + str(mb.get("run")) + " |", "|---|---|---|",
         f"| Success | {_f(ta['success'], pct=True)} | {_f(tb['success'], pct=True)} |",

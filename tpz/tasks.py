@@ -34,6 +34,12 @@ class Task:
     tools: list = field(default_factory=list)
     reference: list = field(default_factory=list)
     stale: object = None
+    stream: int | None = None
+    position: int | None = None
+    skeleton: str | None = None
+    occurrence: int | None = None
+    drifts: bool = False
+    drift: dict | None = None
 
     def public(self) -> dict:
         """What a harness is allowed to see."""
@@ -811,7 +817,12 @@ SWEEP = {
 }
 
 # Task sets: generators, tasks per family, and the label their draws come from.
-SETS = {"smoke": (SMOKE, [5] * 6, ()), "sweep": (SWEEP, [34, 34, 33, 33, 33, 33], ("sweep",))}
+SETS = {"smoke": (SMOKE, [5] * 6, ()), "sweep": (SWEEP, [34, 34, 33, 33, 33, 33], ("sweep",)),
+        "streams": (SWEEP, None, ("streams",))}
+
+STREAMS, RECURRING, OCCURRENCES, ONE_OFFS, IMPOSSIBLE, DRIFT_AFTER = 20, 6, 5, 15, 5, 30
+STREAM_LEN = RECURRING * OCCURRENCES + ONE_OFFS + IMPOSSIBLE
+ZIPF = 1.0
 
 
 def personas(w: World) -> list[int]:
@@ -829,7 +840,9 @@ def build(seed: str | None = None, packages: dict | None = None, task_set: str =
     world = generate(seed)
     packages = packages or engine.load(seed)
     generators, counts, label = SETS[task_set]
-    mirrored = {k for p in packages.values() for k, r in p.resources.items() if r.mirror}
+    mirrored = {r.kind for p in packages.values() for r in p.resources.values() if r.mirror}
+    if task_set == "streams":
+        return streams(seed, world, packages, mirrored)
     rng = Rng("tasks", seed, *label)
     cast = personas(world)
     tasks, prompts = [], set()
@@ -860,6 +873,120 @@ def build(seed: str | None = None, packages: dict | None = None, task_set: str =
             tries = 0
     return tasks
 
+
+
+def _family(gen) -> str:
+    return next(f for f, gens in SWEEP.items() if gen in gens)
+
+
+def _zipf_draw(rng, ranked: list, k: int) -> list:
+    """k distinct items, the item at rank r drawn with weight 1/r^ZIPF, so a
+    few call graphs carry most of the usage, as in real work."""
+    pool, out = list(ranked), []
+    while pool and len(out) < k:
+        weights = [1 / (ranked.index(g) + 1) ** ZIPF for g in pool]
+        x = rng.next() / 2 ** 64 * sum(weights)
+        for g, wgt in zip(pool, weights):
+            x -= wgt
+            if x < 0:
+                break
+        pool.remove(g)
+        out.append(g)
+    return out
+
+
+def streams(seed, world, packages, mirrored) -> list[Task]:
+    """One stream per persona: recurring skeletons spaced through it, one-offs,
+    impossible asks, and a drift event after task 30 that retires a tool the
+    drift skeleton used. Tasks after the drift are solved against the drifted
+    catalog, which the runner serves for them."""
+    ranked = sorted((g for f in FAMILIES[:-1] for g in SWEEP[f]), key=lambda g: g.__name__)
+    Rng("skeletons", seed).shuffle(ranked)
+    cast = personas(world)
+    Rng("cast", seed).shuffle(cast)
+    out = []
+    for s in range(STREAMS):
+        me = cast[s % len(cast)]
+        p = world.get("person", me)
+        intro = f"I'm {p['name']}, {_article(p['title'])} on the {world.get('team', p['team'])['name']} team."
+        rng = Rng("stream", seed, s)
+        prompts = set()
+
+        def draw(gen, n):
+            got = []
+            for attempt in range(1, 40):
+                if len(got) == n:
+                    break
+                made = gen(world, Rng("stream-task", seed, s, gen.__name__, attempt), me)
+                if made[0] not in prompts and made[0] not in {g[0] for g in got}:
+                    got.append(made)
+            return got if len(got) == n else None
+
+        recurring = []
+        for gen in _zipf_draw(rng, ranked, len(ranked)):
+            occ = draw(gen, OCCURRENCES)
+            if occ:
+                recurring.append((gen, occ))
+                prompts |= {o[0] for o in occ}
+            if len(recurring) == RECURRING:
+                break
+        singles = []
+        for gen in _zipf_draw(rng, [g for g in ranked if g not in {r[0] for r in recurring}], len(ranked)):
+            one = draw(gen, 1)
+            if one:
+                singles.append((gen, one[0]))
+                prompts.add(one[0][0])
+            if len(singles) == ONE_OFFS:
+                break
+        for gen in rng.sample(SWEEP["impossible"], IMPOSSIBLE):
+            singles.append((gen, draw(gen, 1)[0]))
+
+        # Occurrence i of each skeleton lands in the i-th fifth of the stream;
+        # the drift skeleton's fall three before the drift and two after.
+        slots = {}
+        free = set(range(1, STREAM_LEN + 1))
+        bands = [(1, 10), (11, 20), (21, 30), (31, 40), (41, 50)]
+        for j, (gen, occ) in enumerate(recurring):
+            for i, made in enumerate(occ):
+                lo, hi = bands[i]
+                pos = rng.pick(sorted(x for x in free if lo <= x <= hi))
+                free.remove(pos)
+                slots[pos] = (gen, made, i + 1, j == 0)
+        order = rng.sample(sorted(free), len(free))
+        for pos, (gen, made) in zip(order, singles):
+            slots[pos] = (gen, made, None, False)
+
+        current, drift = packages, None
+        for pos in range(1, STREAM_LEN + 1):
+            gen, (prompt, schema, truth, program), occurrence, drifts = slots[pos]
+            if pos == DRIFT_AFTER + 1:
+                drift = _drift(rng, out, s, packages)
+                current = dict(packages) | {drift["package"]: packages[drift["package"]].retired(drift["tool"])}
+            family = "impossible" if program is None else _family(gen)
+            t = Task(f"s{s + 1:02d}-{pos:02d}", family, p["name"], f"{intro} {prompt}", schema, stream=s + 1,
+                     position=pos, skeleton=gen.__name__ if program else "impossible", occurrence=occurrence,
+                     drifts=drifts, drift=drift)
+            if program is None:
+                t.unable = True
+            else:
+                _solve(t, gen, world, current, program, truth, mirrored)
+            out.append(t)
+    return out
+
+
+def _drift(rng, tasks, stream, packages) -> dict:
+    """A tool every earlier occurrence of the drift skeleton used."""
+    before = [t for t in tasks if t.stream == stream + 1 and t.drifts]
+    shared = set.intersection(*(set(t.tools) for t in before))
+    ok = []
+    for x in sorted(shared):
+        pkg, tool = x.split("/")
+        if packages[pkg].can_drift(tool):
+            ok.append((pkg, tool))
+    if not ok:
+        raise AssertionError(f"stream {stream + 1}: the drift skeleton shares no tool that can drift")
+    pkg, tool = rng.pick(ok)
+    return {"package": pkg, "tool": tool}
 
 
 def _solve(t, gen, world, packages, program, truth, mirrored):
