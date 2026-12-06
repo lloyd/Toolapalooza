@@ -11,7 +11,7 @@ from pathlib import Path
 from . import __version__, engine
 from .score import score
 from .harness import TASK_SECONDS
-from .server import CALL_CAP, Backend, Server
+from .server import BUDGET_FACTOR, Backend, Server, budget_for
 from .tasks import PUBLIC_SEED, build, release_seed, seed_key
 from .world import diff, generate
 
@@ -40,7 +40,7 @@ TRACKS = ("stateless", "persistent")
 
 def run(harness, tasks=None, run_id: str | None = None, trials: int = 1, out_dir: Path | None = None,
         seed: str | None = None, quiet: bool = False, mess: int = 0, tier: str = "S",
-        task_set: str = "smoke", track: str = "stateless", paraphrases: Path | None = None) -> Path:
+        task_set: str = "smoke", track: str = "stateless", paraphrases: Path | None = None, budget: float = BUDGET_FACTOR) -> Path:
     """Runs the tasks against the catalog for (seed, mess, tier). Tasks
     passed in must have been built against that same catalog.
 
@@ -72,11 +72,11 @@ def run(harness, tasks=None, run_id: str | None = None, trials: int = 1, out_dir
             "version": __version__, "packages": _digest("".join(sorted(p.read_text() for p in
                                                                          engine.PACKAGES_DIR.glob("*.toml")))),
             "tasks": len(tasks), "trials": trials,
-            "paraphrases": _digest(paraphrases.read_text()) if paraphrases else None}
+            "paraphrases": _digest(paraphrases.read_text()) if paraphrases else None, "budget": budget}
     meta_path = out / "meta.json"
     if kept and meta_path.exists():
         before = json.loads(meta_path.read_text())
-        for k in ("harness", "model", "seed_key", "set", "mess", "tier", "track", "paraphrases"):
+        for k in ("harness", "model", "seed_key", "set", "mess", "tier", "track", "paraphrases", "budget"):
             if before.get(k, meta[k]) != meta[k]:
                 raise SystemExit(f"run {run_id} has {k} {before[k]!r}, not {meta[k]!r}: name a new run to change it")
     meta_path.write_text(json.dumps(meta, indent=2) + "\n")
@@ -102,7 +102,7 @@ def run(harness, tasks=None, run_id: str | None = None, trials: int = 1, out_dir
                     installs.write(json.dumps(_install(harness, backend, server, unit[0], trial)) + "\n")
                 for t in unit:
                     row = _one(harness, backend, server, world, t, trial, run_id, quiet, catalog_for(t),
-                               wrap=track == "stateless")
+                               wrap=track == "stateless", budget=budget)
                     rows.write(json.dumps(row, sort_keys=True) + "\n")
                     rows.flush()
                     if not quiet:
@@ -180,10 +180,12 @@ def _tokens(usage: dict) -> int:
     return sum(int(usage.get(k, 0)) for k in ("input", "output", "cache_read", "cache_write"))
 
 
-def _one(harness, backend, server, world, t, trial, run_id, quiet=False, packages=None, wrap=True) -> dict:
+def _one(harness, backend, server, world, t, trial, run_id, quiet=False, packages=None, wrap=True,
+         budget: float = BUDGET_FACTOR) -> dict:
     token = f"{t.id}.{trial}"
     session = backend.open(token, packages)
-    public = t.public()
+    session.budget = budget_for(t.min_calls, budget)
+    public = t.public() | {"budget": session.budget}
     if harness.sees_reference:
         public["reference"] = {"calls": t.reference, "answer": t.answer, "unable": t.unable, "tools": t.tools}
     t0 = time.monotonic()
@@ -208,13 +210,14 @@ def _one(harness, backend, server, world, t, trial, run_id, quiet=False, package
     if "error" in reply and error is None:
         error = str(reply.pop("error"))
     s = score(t, reply, diff(world, session.world), session.calls)
-    if len(session.calls) >= CALL_CAP:
-        ended = "call_budget"
+    if len(session.calls) > session.budget:
+        # It was refused a call: it needed more than it was given, whatever it answered.
+        ended, s["success"], s["call_resistance"] = "call_budget", False, None
     if seconds > TASK_SECONDS and ended == "done":
         ended, s["success"], s["call_resistance"] = "time_budget", False, None
     return {"run": run_id, "task": t.id, "family": t.family, "trial": trial, "harness": harness.name,
             "model": harness.model, **s, "reply_value": reply.get("answer", reply.get("unable")),
-            "error": error, "ended": ended, "tokens_input": usage.get("input", 0),
+            "error": error, "ended": ended, "budget": session.budget, "tokens_input": usage.get("input", 0),
             "tokens_output": usage.get("output", 0), "tokens_cache_read": usage.get("cache_read", 0),
             "tokens_cache_write": usage.get("cache_write", 0), "seconds": round(seconds, 3),
             "stream": t.stream, "skeleton": t.skeleton, "occurrence": t.occurrence, "drifts": t.drifts,

@@ -679,6 +679,33 @@ class Hardening(unittest.TestCase):
         left = next(t for t in SWEEP if "writing off" in t.prompt and t.answer is False)
         self.assertEqual(left.state, [])
 
+    def test_a_task_refused_a_call_fails_whatever_it_answers(self):
+        from tpz.server import budget_for
+        self.assertEqual([budget_for(m, 3) for m in (0, 2, 4, 21, 90)], [10, 10, 12, 63, 200])
+        self.assertEqual(budget_for(2, 0), CALL_CAP)
+
+        class Wasteful(harness.ReferenceHarness):
+            name = "wasteful"
+
+            def task(self, task, catalog_url):
+                cat = http_json(catalog_url)
+                self.seen = cat["budget"], task["budget"]
+                url = next(p["http"] for p in cat["packages"] if p["name"] == "tracker")
+                for _ in range(11):
+                    http_json(f"{url}/count_tickets", {})
+                return {"answer": task["reference"]["answer"]}
+        one = tasks.select(TASKS, ["lookup-01"])
+        h = Wasteful()
+        row = _run(h, one)[0]
+        self.assertEqual(h.seen, (10, 10))  # before any budget=0 run
+        self.assertEqual((row["success"], row["ended"], row["answer_ok"], row["budget"]),
+                         (False, "call_budget", True, 10))
+        with tempfile.TemporaryDirectory() as d:
+            out = run(h, one, "free", out_dir=Path(d), seed="dev", quiet=True, budget=0)
+            self.assertTrue(load(str(out))[1][0]["success"])
+            with self.assertRaises(SystemExit):
+                run(h, one, "free", out_dir=Path(d), seed="dev", quiet=True)
+
     def test_the_handoff_adapter_passes_a_task_through_files(self):
         with tempfile.TemporaryDirectory() as d:
             box = Path(d) / "box"
