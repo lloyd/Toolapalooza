@@ -1,0 +1,43 @@
+name = "tracker"
+title = "Tracker"
+description = "Issue tracking: tickets, the projects they belong to, teams and users."
+
+[style]
+naming = "snake"
+ids = "prefixed"
+dates = "iso"
+paging = "cursor"
+page_size = 20
+errors = "object"
+
+[resources.ticket]
+fields = { title = "title", project = "project_id", assignee = "assignee_id", reporter = "reporter_id", status = "status", priority = "priority", created = "created_at", points = "points" }
+ops = ["list", "get", "search", "create", "update", "delete"]
+filters = ["project", "assignee", "status", "priority"]
+search = ["title"]
+required = ["title", "project"]
+writable = ["title", "project", "assignee", "reporter", "status", "priority", "points"]
+defaults = { status = "open", priority = "medium", created = "now", points = 1 }
+actions = [
+  { name = "close", set = { status = "closed" }, description = "Close a ticket." },
+  { name = "reopen", set = { status = "open" }, description = "Reopen a closed ticket." },
+  { name = "assign", params = ["assignee"], description = "Assign a ticket to a user." },
+]
+
+[resources.project]
+fields = { name = "name", team = "team_id", status = "status", due = "due_date" }
+ops = ["list", "get", "create", "update"]
+filters = ["team", "status"]
+required = ["name", "team"]
+defaults = { status = "active" }
+
+[resources.team]
+fields = { name = "name", lead = "lead_id" }
+ops = ["list", "get"]
+
+[resources.person]
+noun = "user"
+fields = { name = "name", team = "team_id", title = "title" }
+ops = ["list", "get", "search"]
+filters = ["team"]
+search = ["name"]
