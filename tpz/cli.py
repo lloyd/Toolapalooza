@@ -96,6 +96,32 @@ def cmd_realism(a):
         print(line)
 
 
+def cmd_campaign(a):
+    from .campaign import campaign
+    baselines = [] if a.baselines == "none" else a.baselines.split(",")
+    root = campaign(a.name, _provider(a), a.harness or [], baselines, a.tiers.split(","), a.trials, a.mess,
+                    not a.no_ablation, a.learning, a.tasks.split(",") if a.tasks else None, a.streams)
+    print((root / "report.md").read_text())
+    print(f"report: {root / 'report.md'}")
+
+
+def cmd_report(a):
+    from pathlib import Path
+
+    from .campaign import report
+    root = Path(a.campaign)
+    if not root.exists():
+        root = Path.cwd() / "out" / "campaigns" / a.campaign
+    print(report(root))
+
+
+def cmd_seed(a):
+    import secrets
+    seed = secrets.token_urlsafe(24)
+    print(f"{seed}\n\nKey {T.seed_key(seed)}. Keep the seed itself private: set TPZ_SEED to it for an official "
+          f"campaign, and publish only the key, which every row and report carries.")
+
+
 def cmd_probe(a):
     from .probe import probe
     print(probe(T.release_seed(), tier=a.tier, task_set=a.set))
@@ -176,6 +202,28 @@ def main(argv=None):
     s.add_argument("--seeds", help="comma-separated seeds (default: TPZ_SEED and three others)")
     s.add_argument("--tier", default="S", choices=engine.TIERS, help="catalog size tier (default S)")
     s.set_defaults(fn=cmd_verify)
+
+    s = sub.add_parser("campaign", help="run every configuration a published result needs, and write its report")
+    s.add_argument("name")
+    s.add_argument("--baselines", default="oracle,naive,search", help="comma-separated, or none")
+    s.add_argument("--harness", action="append", help="another harness to run alongside them; repeatable")
+    s.add_argument("--tiers", default="S,M,L")
+    s.add_argument("--trials", type=int, default=3)
+    s.add_argument("--mess", type=int, choices=range(4), default=3)
+    s.add_argument("--no-ablation", action="store_true", help="skip the mess 0 runs at the largest tier")
+    s.add_argument("--learning", action="store_true", help="also run the streams on both tracks at the largest tier")
+    s.add_argument("--tasks", help="comma-separated sweep id prefixes, to try a campaign small first")
+    s.add_argument("--streams", type=int, help="with --learning, only the first N streams")
+    provider_args(s)
+    s.set_defaults(fn=cmd_campaign)
+
+    s = sub.add_parser("report", help="rewrite a campaign's report from its runs")
+    s.add_argument("campaign")
+    s.set_defaults(fn=cmd_report)
+
+    s = sub.add_parser("seed", help="seed new: make a private seed for an official campaign")
+    s.add_argument("action", choices=["new"])
+    s.set_defaults(fn=cmd_seed)
 
     s = sub.add_parser("synth", help="write the synthesized tier M and L package specs out as TOML")
     s.add_argument("dir")

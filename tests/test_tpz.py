@@ -401,6 +401,16 @@ class Runs(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 run(harness.ReferenceHarness(), one, "r", out_dir=Path(d), quiet=True, mess=3)
 
+    def test_a_private_seed_never_lands_in_a_file(self):
+        secret = "s3cret-seed-for-a-test"
+        with tempfile.TemporaryDirectory() as d:
+            one = tasks.select(tasks.build(secret, PACKAGES), ["lookup-01"])
+            out = run(harness.ReferenceHarness(), one, "p", out_dir=Path(d), seed=secret, quiet=True)
+            meta = json.loads((out / "meta.json").read_text())
+            self.assertEqual((meta["public_seed"], meta["seed_key"]), (False, tasks.seed_key(secret)))
+            for f in out.iterdir():
+                self.assertNotIn(secret, f.read_text(), f.name)
+
     def test_a_command_adapter(self):
         rows = _run(harness.make(f"cmd:python3 {ROOT / 'adapters' / 'template.py'}"))
         self.assertEqual({r["family"] for r in rows if r["success"]}, {"impossible"})
@@ -427,7 +437,10 @@ class FakeModel(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    requests = 0
+
     def do_POST(self):
+        FakeModel.requests += 1
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         names = {t["function"]["name"] for t in body.get("tools", [])}
         msgs = body["messages"]
@@ -520,6 +533,32 @@ class Agent(unittest.TestCase):
                     self.assertTrue(r["success"], (mode, r))
                     self.assertEqual(r["calls"], 1)
                     self.assertEqual((r["tokens_input"], r["tokens_cache_read"]), (60 * turns, 40 * turns))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_a_campaign_runs_resumes_and_reports(self):
+        from tpz.campaign import campaign
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), FakeModel)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            p = providers.make("openai", "fake", {"base_url": f"http://127.0.0.1:{httpd.server_address[1]}/v1",
+                                                  "context": "5000"})
+            sweep = tasks.build("dev", PACKAGES, "sweep")
+            ids = [t.id for t in sweep if "email address?" in t.prompt and "assigned" not in t.prompt]
+            with tempfile.TemporaryDirectory() as d:
+                def go():
+                    return campaign("c", p, tiers=("S",), trials=2, mess=0, prefixes=ids, out_dir=Path(d),
+                                    quiet=True)
+                root = go()
+                spent = FakeModel.requests
+                self.assertEqual(go(), root)
+                self.assertEqual(FakeModel.requests, spent)
+                text = (root / "report.md").read_text()
+            self.assertIn("| oracle | S | 251 | 100%", text)
+            self.assertIn("| search | S | 251 | 100%", text)
+            self.assertIn("| naive | S | 251 | 0%", text)
+            self.assertIn("public seed", text)
         finally:
             httpd.shutdown()
             httpd.server_close()
