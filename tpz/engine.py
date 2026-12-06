@@ -1,5 +1,6 @@
 import base64
 import copy
+import dataclasses
 import json
 import re
 import tomllib
@@ -22,7 +23,7 @@ TIERS = ("S", "M", "L")
 OPS = ("list", "get", "search", "count", "create", "update", "delete")
 READ_OPS = ("list", "get", "search", "count")
 SPEC_KEYS = {"format", "name", "title", "description", "tier", "style", "mess", "resources"}
-RESOURCE_KEYS = {"noun", "plural", "fields", "ops", "filters", "search", "required", "writable", "defaults",
+RESOURCE_KEYS = {"kind", "names", "noun", "plural", "fields", "ops", "filters", "search", "required", "writable", "defaults",
                  "actions", "describe", "verbs", "mirror"}
 
 # Planted defects and the share of tools each reaches at mess 3; the dial
@@ -68,6 +69,7 @@ class Tool:
     v2: str = ""
     page_cap: int | None = None
     ignored: frozenset = frozenset()
+    resource: str = ""
 
     def definition(self) -> dict:
         return {"name": self.name, "description": self.description, "inputSchema": self.input_schema}
@@ -75,6 +77,7 @@ class Tool:
 
 @dataclass
 class Resource:
+    name: str
     kind: str
     noun: str
     plural: str
@@ -89,6 +92,7 @@ class Resource:
     describe: dict
     verbs: dict
     mirror: bool
+    names: dict
 
 
 class Package:
@@ -123,7 +127,7 @@ class Package:
             bad = set(r) - RESOURCE_KEYS
             if bad:
                 raise ValueError(f"{source}: resources.{k} has unknown key {sorted(bad)[0]!r}")
-            res = self._resource(k, r)
+            res = self._resource(k, r.get("kind", k), r)
             if res.mirror and not Rng("twin", seed, self.name, k).chance(self.shares["twins"] * mess / 3):
                 continue
             self.resources[k] = res
@@ -168,8 +172,8 @@ class Package:
             if t.op in ("list", "search") and u_page < sh["undocumented_paging"]:
                 t.page_cap = rng.between(max(2, self.page_size // 4), self.page_size - 1)
             if u_ver < sh["versions"] and not t.mirror:
-                v2 = Tool(self._versioned(name), clean[name], copy.deepcopy(t.input_schema), t.op, t.kind,
-                          t.action, page_cap=None, ignored=t.ignored)
+                v2 = dataclasses.replace(t, name=self._versioned(name), description=clean[name],
+                                         input_schema=copy.deepcopy(t.input_schema), page_cap=None)
                 if v2.name in self.tools:
                     continue
                 t.v1 = "partial" if t.op in READ_OPS and rng.chance(0.5) else "retired"
@@ -182,6 +186,26 @@ class Package:
             return name + "V2"
         return name + ("-v2" if self.style["naming"] == "kebab" else "_v2")
 
+    def retired(self, name: str) -> "Package":
+        """This package after a drift event: name now fails, naming the v2
+        that replaces it. The original is left as it was."""
+        t = self.tools[name]
+        if not self.can_drift(name):
+            raise ValueError(f"{self.name}: {name} cannot drift")
+        p = copy.copy(self)
+        p.tools, p.logical = dict(self.tools), dict(self.logical)
+        v2 = dataclasses.replace(t, name=self._versioned(name))
+        p.tools[name] = dataclasses.replace(t, v1="retired", v2=v2.name)
+        p.tools[v2.name] = v2
+        p.logical[name] = v2.name
+        return p
+
+    def can_drift(self, name: str) -> bool:
+        """Only a plain tool drifts: not a mirror, nor either side of a version."""
+        t = self.tools[name]
+        return not (t.mirror or t.v1 or t.v2 or name in self.logical.values()
+                    or self._versioned(name) in self.tools)
+
     def resolve(self, name: str) -> str:
         """The working tool for a logical name: v2 where mess retired v1."""
         return self.logical.get(name, name)
@@ -191,14 +215,14 @@ class Package:
             raise ValueError(f"{self.name}: two tools named {tool.name}")
         self.tools[tool.name] = tool
 
-    def _resource(self, kind, r) -> Resource:
+    def _resource(self, name, kind, r) -> Resource:
         if kind not in SCHEMA:
             raise ValueError(f"{self.name}: no entity type {kind!r}")
         fields = r["fields"]
         for f in fields:
             if f not in SCHEMA[kind]:
                 raise ValueError(f"{self.name}: {kind} has no field {f!r}")
-        noun = r.get("noun", kind)
+        noun = r.get("noun", name)
         mirror = r.get("mirror", False)
         ops = r.get("ops", list(READ_OPS) if mirror else ["list", "get"])
         for op in ops:
@@ -206,10 +230,10 @@ class Package:
                 raise ValueError(f"{self.name}: {kind} has unknown op {op!r}")
             if mirror and op not in READ_OPS:
                 raise ValueError(f"{self.name}: {kind} is a mirror, so it can only be read")
-        return Resource(kind, noun, r.get("plural", noun + "s"), fields, ops,
+        return Resource(name, kind, noun, r.get("plural", noun + "s"), fields, ops,
                         r.get("filters", []), r.get("search", []), r.get("required", []),
                         r.get("writable", list(fields)), r.get("defaults", {}), r.get("actions", []),
-                        r.get("describe", {}), r.get("verbs", {}), mirror)
+                        r.get("describe", {}), r.get("verbs", {}), mirror, r.get("names", {}))
 
     def name_for(self, verb: str, noun: str) -> str:
         words = verb.split("_") + noun.split("_")
@@ -249,8 +273,8 @@ class Package:
             if op == "create":
                 required += [res.fields[f] for f in res.required]
         text = res.describe.get(op) or self._describe(res, op)
-        return Tool(self.name_for(res.verbs.get(op, op), noun), text, _object(props, required), op, res.kind,
-                    mirror=res.mirror)
+        name = res.names.get(op) or self.name_for(res.verbs.get(op, op), noun)
+        return Tool(name, text, _object(props, required), op, res.kind, mirror=res.mirror, resource=res.name)
 
     def _action_tool(self, res: Resource, act: dict) -> Tool:
         props = {self.id_param(res): self._id_schema(res.kind, f"The {res.noun}'s id.")}
@@ -259,7 +283,8 @@ class Package:
             props[res.fields[f]] = self._field_schema(res.kind, f)
         required = [self.id_param(res)] + [res.fields[f] for f in params]
         text = act.get("description") or f"{act['name'].capitalize()} a {res.noun}."
-        return Tool(self.name_for(act["name"], res.noun), text, _object(props, required), "action", res.kind, act)
+        name = res.names.get(act["name"]) or self.name_for(act["name"], res.noun)
+        return Tool(name, text, _object(props, required), "action", res.kind, act, resource=res.name)
 
     def _describe(self, res: Resource, op: str) -> str:
         paging = {"cursor": f"Returns up to {self.page_size} at a time; pass next_cursor back as cursor for more.",
@@ -368,8 +393,8 @@ class Package:
             return _fmt_time(v, t, self.style["dates"])
         return v
 
-    def decode(self, world: World, kind: str, f: str, v):
-        t, api = SCHEMA[kind][f], self.resources[kind].fields[f]
+    def decode(self, world: World, res: Resource, f: str, v):
+        t, api = SCHEMA[res.kind][f], res.fields[f]
         if v is None and t.startswith("ref:"):
             return None
         if t.startswith("ref:"):
@@ -402,11 +427,10 @@ class Package:
             raise ToolError("not_found", f"{api}: no {kind} {x!r}")
         return n
 
-    def render(self, kind: str, n: int, record: dict) -> dict:
-        res = self.resources[kind]
-        out = {"id": self.encode_id(kind, n)}
+    def render(self, res: Resource, n: int, record: dict) -> dict:
+        out = {"id": self.encode_id(res.kind, n)}
         for f, api in res.fields.items():
-            out[api] = self.encode(kind, f, record.get(f))
+            out[api] = self.encode(res.kind, f, record.get(f))
         return out
 
     # Calls
@@ -451,7 +475,7 @@ class Package:
         for r in tool.input_schema.get("required", []):
             if args.get(r) is None:
                 raise ToolError("invalid_argument", f"missing required argument {r!r}")
-        res = self.resources[tool.kind]
+        res = self.resources[tool.resource]
         if tool.op in ("list", "search"):
             return self._list(world, res, args, tool.op == "search", tool.page_cap)
         if tool.op == "count":
@@ -463,20 +487,20 @@ class Package:
                 record[f] = _default(res.kind, f, v)
             record |= self._fields(world, res, args, res.writable)
             n = world.insert(res.kind, record)
-            return self.render(res.kind, n, record)
+            return self.render(res, n, record)
         n, record = self._target(world, res, args)
         if tool.op == "get":
-            return self.render(res.kind, n, record)
+            return self.render(res, n, record)
         if tool.op == "delete":
             del world.table(res.kind)[n]
             return {"deleted": True, "id": self.encode_id(res.kind, n)}
         if tool.op == "update":
             record |= self._fields(world, res, args, res.writable)
-            return self.render(res.kind, n, record)
+            return self.render(res, n, record)
         record |= self._fields(world, res, args, tool.action.get("params", []))
         for f, v in tool.action.get("set", {}).items():
             record[f] = _default(res.kind, f, v)
-        return self.render(res.kind, n, record)
+        return self.render(res, n, record)
 
     def _target(self, world, res, args):
         raw = args[self.id_param(res)]
@@ -487,7 +511,7 @@ class Package:
         return n, record
 
     def _fields(self, world, res, args, allowed) -> dict:
-        return {f: self.decode(world, res.kind, f, args[res.fields[f]]) for f in allowed if res.fields[f] in args}
+        return {f: self.decode(world, res, f, args[res.fields[f]]) for f in allowed if res.fields[f] in args}
 
     def _match(self, world, res, match) -> list:
         return [(n, r) for n, r in sorted(world.table(res.kind).items())
@@ -507,7 +531,7 @@ class Package:
             # Pages are numbered in the size actually served, so paging through still reaches every item.
             start = start // size * cap if self.style["paging"] == "page" else start
             size = cap
-        items = [self.render(res.kind, n, r) for n, r in rows[start:start + size]]
+        items = [self.render(res, n, r) for n, r in rows[start:start + size]]
         more = start + size < len(rows)
         p = self.style["paging"]
         if p == "cursor":
@@ -602,10 +626,15 @@ def _object(props: dict, required: list) -> dict:
 def load(seed: str = "dev", mess: int = 0, tier: str = "S", directory: Path = PACKAGES_DIR) -> dict[str, Package]:
     """Every package in the tier (tiers nest: S is in M, M is in L), with
     the seed's mess at this level."""
+    if tier not in TIERS:
+        raise ValueError(f"tier must be one of {', '.join(TIERS)}")
+    found = [(tomllib.loads(p.read_text()), p.name) for p in sorted(directory.glob("*.toml"))]
     pkgs = {}
-    for p in sorted(directory.glob("*.toml")):
-        pkg = Package(tomllib.loads(p.read_text()), seed, mess, p.name)
-        if TIERS.index(pkg.tier) <= TIERS.index(tier):
+    for spec, source in found:
+        if spec.get("tier") in TIERS and TIERS.index(spec["tier"]) <= TIERS.index(tier):
+            pkg = Package(spec, seed, mess, source)
+            if pkg.name in pkgs:
+                raise ValueError(f"{source}: a second package named {pkg.name}")
             pkgs[pkg.name] = pkg
     return pkgs
 

@@ -47,7 +47,13 @@ class Mcp:
         return r["result"]
 
     def tools(self) -> list[dict]:
-        return self.request("tools/list", {})["tools"]
+        out, params = [], {}
+        while True:
+            page = self.request("tools/list", params)
+            out += page["tools"]
+            if not page.get("nextCursor"):
+                return out
+            params = {"cursor": page["nextCursor"]}
 
     def call(self, name: str, args: dict) -> tuple[str, bool]:
         r = self.request("tools/call", {"name": name, "arguments": args})
@@ -94,6 +100,72 @@ class ReferenceHarness(Harness):
             http_json(f"{base[c['package']]}/{c['tool']}", c["args"])
         ref = task["reference"]
         return {"unable": "no tool can do this"} if ref["unable"] else {"answer": ref["answer"]}
+
+
+class LearnerHarness(Harness):
+    """A scripted stand-in for a harness that learns, to prove the learning
+    metrics move; never a result. It is given each task's reference. The
+    first time it meets a kind of task (the set of tools its reference uses,
+    which a real learner would have to work out) it reads every package's tool list
+    to find its tools; after that it calls the tools it remembers, and when
+    one fails, as a retired tool does after drift, it reads the lists again.
+    Its tokens are the bytes it reads over four. Memory lasts until end(),
+    so on the stateless track it never learns anything."""
+
+    name = "learner"
+    sees_reference = True
+
+    def __init__(self):
+        self.memory = {}
+
+    def task(self, task, catalog_url):
+        cat = http_json(catalog_url)
+        base = {p["name"]: p for p in cat["packages"]}
+        ref = task["reference"]
+        read = len(task["prompt"].encode())
+
+        def discover():
+            nonlocal read
+            for p in base.values():
+                read += len(json.dumps(Mcp(p["mcp"]).tools()).encode())
+
+        def call(pkg, tool, args):
+            nonlocal read
+            out = http_json(f"{base[pkg]['http']}/{tool}", args)
+            read += len(json.dumps(out).encode())
+            return _failed(out)
+
+        key = tuple(sorted({(c["package"], _logical(c["tool"])) for c in ref["calls"]}))
+        known = self.memory.get(key)
+        if known is None and ref["calls"]:
+            discover()
+        steps = []
+        for i, c in enumerate(ref["calls"]):
+            remembered = known[i] if known and i < len(known) else None
+            if remembered and remembered != c["tool"] and _logical(remembered) == _logical(c["tool"]):
+                if call(c["package"], remembered, c["args"]):
+                    discover()
+            call(c["package"], c["tool"], c["args"])
+            steps.append(c["tool"])
+        self.memory[key] = steps
+        usage = {"input": read // 4, "output": 0, "cache_read": 0, "cache_write": 0}
+        if ref["unable"]:
+            return {"unable": "no tool can do this", "usage": usage}
+        return {"answer": ref["answer"], "usage": usage}
+
+    def end(self):
+        self.memory = {}
+        return {}
+
+
+def _logical(tool: str) -> str:
+    return re.sub(r"(_v2|-v2|V2)$", "", tool)
+
+
+def _failed(out) -> bool:
+    if isinstance(out, str):
+        return out.startswith("ERROR")
+    return isinstance(out, dict) and ("error" in out and (out.get("ok") is False or isinstance(out["error"], dict)))
 
 
 SYSTEM = """You work for a mid-size company and act on a coworker's requests using the company's software, \
@@ -275,6 +347,8 @@ class CommandHarness(Harness):
 def make(spec: str, provider=None, tools: str = "all", model: str | None = None) -> Harness:
     if spec == "reference":
         return ReferenceHarness()
+    if spec == "learner":
+        return LearnerHarness()
     if spec == "agent":
         if provider is None:
             raise SystemExit("--harness agent needs --provider (anthropic, openai or module:Class)")

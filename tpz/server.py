@@ -9,6 +9,7 @@ from .engine import Package, ToolError, result_text
 from .world import World
 
 CALL_CAP = 200
+TOOLS_PAGE = 500
 PROTOCOL = "2025-06-18"
 
 
@@ -16,8 +17,8 @@ class Session:
     """One task's view of the backend: its own copy of the world and a log
     of every call made with its token."""
 
-    def __init__(self, world: World):
-        self.world = world
+    def __init__(self, world: World, packages: dict[str, Package]):
+        self.world, self.packages = world, packages
         self.calls = []
         self.lock = threading.Lock()
 
@@ -28,9 +29,11 @@ class Backend:
         self.sessions: dict[str, Session] = {}
         self.lock = threading.Lock()
 
-    def open(self, token: str) -> Session:
+    def open(self, token: str, packages: dict[str, Package] | None = None) -> Session:
+        """A session for one task, on a fresh world and, after a drift event,
+        that task's catalog."""
         with self.lock:
-            s = self.sessions[token] = Session(self.base.copy())
+            s = self.sessions[token] = Session(self.base.copy(), packages or self.packages)
             return s
 
     def close(self, token: str) -> Session:
@@ -41,7 +44,7 @@ class Backend:
         with self.lock:
             s = self.sessions.get(token)
             if s is None and self.open_tokens:
-                s = self.sessions[token] = Session(self.base.copy())
+                s = self.sessions[token] = Session(self.base.copy(), self.packages)
             return s
 
     def call(self, s: Session, pkg: Package, tool: str, args, via: str) -> tuple[bool, object]:
@@ -58,11 +61,11 @@ class Backend:
                             "bytes": len(result_text(out).encode()), "ms": round((time.perf_counter() - t0) * 1000, 3)})
             return ok, out
 
-    def catalog(self, base_url: str, token: str) -> dict:
+    def catalog(self, base_url: str, token: str, s: Session) -> dict:
         root = f"{base_url}/t/{token}"
         return {"packages": [{"name": p.name, "title": p.title, "description": p.description, "tools": len(p.tools),
                               "mcp": f"{root}/mcp/{p.name}", "openapi": f"{root}/openapi/{p.name}.json",
-                              "http": f"{root}/http/{p.name}"} for p in self.packages.values()]}
+                              "http": f"{root}/http/{p.name}"} for p in s.packages.values()]}
 
     def openapi(self, base_url: str, token: str, pkg: Package) -> dict:
         paths = {}
@@ -88,11 +91,32 @@ class Backend:
         if method == "ping":
             return _rpc(mid, {})
         if method == "tools/list":
-            return _rpc(mid, {"tools": [t.definition() for t in pkg.tools.values()]})
+            # Paged as MCP allows, so a 4,000-tool package is not one 5 MB reply.
+            defs = _definitions(pkg)
+            try:
+                start = int(params.get("cursor") or 0)
+            except ValueError:
+                return _rpc_error(mid, -32602, "cursor is not one this server gave out")
+            page = {"tools": defs[start:start + TOOLS_PAGE]}
+            if start + TOOLS_PAGE < len(defs):
+                page["nextCursor"] = str(start + TOOLS_PAGE)
+            return _rpc(mid, page)
         if method == "tools/call":
             ok, out = self.call(s, pkg, params.get("name", ""), params.get("arguments") or {}, "mcp")
             return _rpc(mid, {"content": [{"type": "text", "text": result_text(out)}], "isError": not ok})
         return _rpc_error(mid, -32601, f"no method {method}")
+
+
+_DEFS = {}
+
+
+def _definitions(pkg: Package) -> list:
+    """Tool definitions, built once per package object: a drifted package is
+    a new object, so it gets its own."""
+    key = id(pkg)
+    if key not in _DEFS or _DEFS[key][0] is not pkg:
+        _DEFS[key] = (pkg, [t.definition() for t in pkg.tools.values()])
+    return _DEFS[key][1]
 
 
 def _rpc(mid, result):
@@ -131,7 +155,7 @@ def make_handler(backend: Backend, base_url: str):
             if s is None:
                 self._send(404, {"error": f"unknown task token {token!r}"})
                 return False
-            pkg = backend.packages.get(pkg_name) if pkg_name else None
+            pkg = s.packages.get(pkg_name) if pkg_name else None
             if area != "catalog" and pkg is None:
                 self._send(404, {"error": f"no package {pkg_name!r}"})
                 return False
@@ -148,7 +172,7 @@ def make_handler(backend: Backend, base_url: str):
                 return self._send(404, {"error": "not found"})
             token, area, s, pkg, _ = r
             if area == "catalog":
-                return self._send(200, backend.catalog(base_url, token))
+                return self._send(200, backend.catalog(base_url, token, s))
             if area == "openapi":
                 return self._send(200, backend.openapi(base_url, token, pkg))
             if area == "mcp":

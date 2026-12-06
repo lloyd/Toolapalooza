@@ -6,6 +6,7 @@ import tempfile
 import threading
 import unittest
 import unittest.mock
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -49,7 +50,7 @@ class World(unittest.TestCase):
 class Engine(unittest.TestCase):
     def test_ids_round_trip_in_every_style(self):
         for p in PACKAGES.values():
-            for kind in p.resources:
+            for kind in {r.kind for r in p.resources.values()}:
                 n = next(iter(WORLD.table(kind)))
                 self.assertEqual(p.decode_id(WORLD, kind, p.encode_id(kind, n)), n, (p.name, kind))
 
@@ -192,6 +193,55 @@ class Mess(unittest.TestCase):
     def test_search_finds_less_in_the_mess(self):
         from tpz.probe import recall
         self.assertGreater(recall("dev", 0)[20], recall("dev", 3)[20])
+
+
+class Streams(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tasks = tasks.build("dev", MESSY, "streams")
+
+    def test_shape_of_every_stream(self):
+        self.assertEqual(len(self.tasks), 1000)
+        for s in range(1, 21):
+            st = [t for t in self.tasks if t.stream == s]
+            self.assertEqual([t.position for t in st], list(range(1, 51)))
+            self.assertEqual(len({t.prompt for t in st}), 50)
+            self.assertEqual(len({t.persona for t in st}), 1)
+            rec = Counter(t.skeleton for t in st if t.occurrence)
+            self.assertEqual(sorted(rec.values()), [5] * 6)
+            self.assertEqual(sum(t.unable for t in st), 5)
+            drift = [t for t in st if t.drifts]
+            self.assertEqual([t.drift is not None for t in drift], [False] * 3 + [True] * 2)
+            gone = st[-1].drift
+            self.assertTrue(all(t.drift == gone for t in st[30:]) and not any(t.drift for t in st[:30]))
+            self.assertTrue(all(f"{gone['package']}/{gone['tool']}" in t.tools for t in drift[:3]))
+            self.assertFalse(any(f"{gone['package']}/{gone['tool']}" in t.tools for t in st[30:]))
+
+    def test_usage_is_skewed(self):
+        uses = Counter(t.skeleton for t in self.tasks if not t.unable)
+        top = sum(n for _, n in uses.most_common(len(uses) // 5))
+        self.assertGreater(top / sum(uses.values()), 0.4)
+
+    def test_the_learner_learns_only_when_it_may_keep_state(self):
+        from tpz.analysis import drift_recovery, learning_gain
+        two = [t for t in self.tasks if t.stream <= 2]
+        gains = {}
+        for track in ("persistent", "stateless"):
+            with tempfile.TemporaryDirectory() as d:
+                out = run(harness.make("learner"), two, "l", out_dir=Path(d), quiet=True, mess=3,
+                          task_set="streams", track=track)
+                rows = load(str(out))[1]
+            self.assertTrue(all(r["success"] for r in rows))
+            gains[track] = sum(learning_gain(rows)) / len(learning_gain(rows))
+            if track == "persistent":
+                dr = drift_recovery(rows)
+                self.assertGreater(dr["after"]["tokens"], dr["before"]["tokens"])
+        self.assertGreater(gains["persistent"], 0.5)
+        self.assertLess(abs(gains["stateless"]), 0.05)
+
+    def test_persistent_needs_streams(self):
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(SystemExit):
+            run(harness.ReferenceHarness(), TASKS[:1], "p", out_dir=Path(d), quiet=True, track="persistent")
 
 
 class Scoring(unittest.TestCase):
