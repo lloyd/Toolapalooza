@@ -39,6 +39,6 @@
 1. World: new entity types and the stale view.
 2. Engine: spec format v1, `count`, mirrors, the mess layer.
 3. Packages: extend three, write three.
-4. Tasks: truth as a function of the world, new generators, the sweep set.
+4. Tasks: a stale answer from replaying each reference on the stale view, new generators, the sweep set.
 5. Metrics, the probe, CLI flags, tests and README.
 6. The model run for the exit check.

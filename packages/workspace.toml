@@ -1,3 +1,5 @@
+format = 1
+tier = "S"
 name = "workspace"
 title = "Workspace"
 description = "Documents, messages, calendar events and the company directory."
@@ -12,7 +14,8 @@ errors = "flag"
 
 [resources.document]
 fields = { title = "title", author = "authorId", project = "projectId", updated = "updatedAt", words = "wordCount", summary = "summary" }
-ops = ["list", "get", "search", "create", "update", "delete"]
+ops = ["list", "get", "search", "count", "create", "update", "delete"]
+actions = [{ name = "move", params = ["project"], description = "Move a document to another project." }]
 filters = ["author", "project"]
 search = ["title", "summary"]
 required = ["title", "author"]
@@ -21,7 +24,7 @@ defaults = { updated = "now", words = 0 }
 
 [resources.message]
 fields = { sender = "from", recipient = "to", sent = "sentAt", subject = "subject", body = "body" }
-ops = ["list", "get", "search", "create", "delete"]
+ops = ["list", "get", "search", "count", "create", "delete"]
 verbs = { create = "send" }
 filters = ["sender", "recipient"]
 search = ["subject", "body"]
@@ -32,7 +35,12 @@ describe = { create = "Send a message from one person to another." }
 
 [resources.event]
 fields = { title = "title", organizer = "organizerId", attendees = "attendeeIds", start = "startsAt", minutes = "durationMinutes", room = "room" }
-ops = ["list", "get", "search", "create", "update", "delete"]
+ops = ["list", "get", "search", "count", "create", "update", "delete"]
+actions = [
+  { name = "reschedule", params = ["start"], description = "Move an event to a new start time." },
+  { name = "invite", params = ["attendees"], description = "Set who is invited to an event: the full list." },
+  { name = "move_room", params = ["room"], description = "Hold an event in another room." },
+]
 filters = ["organizer", "attendees", "room"]
 search = ["title"]
 required = ["title", "organizer", "start"]
@@ -42,10 +50,30 @@ defaults = { minutes = 30, room = "Video call", attendees = [] }
 noun = "person"
 plural = "people"
 fields = { name = "name", email = "email", title = "title", team = "teamId", manager = "managerId", location = "location" }
-ops = ["list", "get", "search"]
+ops = ["list", "get", "search", "count"]
 filters = ["team", "location"]
 search = ["name", "email"]
 
 [resources.team]
 fields = { name = "name", lead = "leadId" }
-ops = ["list", "get"]
+ops = ["list", "get", "count"]
+
+[resources.channel]
+fields = { name = "name", topic = "topic", visibility = "visibility", owner = "ownerId" }
+ops = ["list", "get", "search", "count", "create", "update", "delete"]
+filters = ["visibility", "owner"]
+search = ["name", "topic"]
+required = ["name", "owner"]
+defaults = { visibility = "public", topic = "" }
+
+[resources.room]
+fields = { name = "name", floor = "floor", seats = "seats" }
+ops = ["list", "get", "count"]
+
+[resources.alert]
+mirror = true
+noun = "alert"
+fields = { title = "title", severity = "severity", status = "status", opened = "openedAt" }
+filters = ["severity", "status"]
+search = ["title"]
+describe = { list = "Alerts from the on-call feed, as of its last sync. Pages are numbered from 1, at most 25 per page." }

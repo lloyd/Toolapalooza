@@ -9,7 +9,6 @@ from .world import NOW, World, diff, generate
 
 PUBLIC_SEED = "dev"
 FAMILIES = ["lookup", "aggregate", "join", "write", "fanout", "impossible"]
-PER_FAMILY = 5
 
 
 def release_seed() -> str:
@@ -34,6 +33,7 @@ class Task:
     min_calls: int = 0
     tools: list = field(default_factory=list)
     reference: list = field(default_factory=list)
+    stale: object = None
 
     def public(self) -> dict:
         """What a harness is allowed to see."""
@@ -48,6 +48,7 @@ class Client:
         self.world, self.packages, self.calls = world, packages, []
 
     def __call__(self, pkg: str, tool: str, **args):
+        tool = self.packages[pkg].resolve(tool)
         self.calls.append({"package": pkg, "tool": tool, "args": args})
         return self.packages[pkg].call(self.world, tool, args)
 
@@ -78,6 +79,10 @@ class Client:
             if pred(item):
                 return item
         raise LookupError(f"{pkg}.{tool}: nothing matched")
+
+    def one(self, pkg: str, tool: str, field: str, value: str, **args):
+        """The record whose field is exactly value, found by searching for it."""
+        return self.find(pkg, tool, lambda r: r[field] == value, query=value, **args)
 
 
 STRING = {"type": "string"}
@@ -153,7 +158,7 @@ def aggregate_open_tickets(w, rng, me):
 
     def program(c):
         pr = c.find("tracker", "list_projects", lambda r: r["name"] == name)
-        return sum(1 for _ in c.pages("tracker", "list_tickets", project_id=pr["id"], status="open"))
+        return c("tracker", "count_tickets", project_id=pr["id"], status="open")["count"]
     return (f"How many tickets in the {name} project are open? Count status open only, not in progress.",
             INTEGER, truth, program)
 
@@ -179,7 +184,7 @@ def aggregate_messages_from(w, rng, me):
     def program(c):
         them = c("workspace", "searchPeople", query=name)["data"][0]["id"]
         mine = c("workspace", "searchPeople", query=my)["data"][0]["id"]
-        return sum(1 for _ in c.pages("workspace", "listMessages", **{"from": them, "to": mine}))
+        return c("workspace", "countMessages", **{"from": them, "to": mine})["count"]
     return f"How many messages have I received from {name}?", INTEGER, truth, program
 
 
@@ -248,7 +253,7 @@ def join_author_open(w, rng, me):
         doc = c("workspace", "searchDocuments", query=d["title"])["data"][0]
         who = c("workspace", "getPerson", personId=doc["authorId"])["name"]
         uid = c("tracker", "search_users", query=who)["items"][0]["id"]
-        return sum(1 for _ in c.pages("tracker", "list_tickets", assignee_id=uid, status="open"))
+        return c("tracker", "count_tickets", assignee_id=uid, status="open")["count"]
     return (f'How many open tickets are assigned to the author of the document "{d["title"]}"?', INTEGER, truth,
             program)
 
@@ -346,17 +351,426 @@ def fanout_void_drafts(w, rng, me):
             f"but is not yet overdue.", DONE, True, program)
 
 
+# The sweep set's generators reach every package. Twin traps pick records a
+# stale mirror gets wrong, so reading the mirror gives the stale answer.
+
+def _changed(w, kind, field, **match):
+    """Records whose mirrored copy holds an older value of field."""
+    return [i for i, r in w.find(kind, **match)
+            if w.stale.get(kind, i) is not None and w.stale.get(kind, i)[field] != r[field]]
+
+
+def _name(w, kind, i):
+    return w.get(kind, i)["name"]
+
+
+def lookup_pr_status(w, rng, me):
+    pr = w.get("pull_request", rng.pick(_changed(w, "pull_request", "status")))
+
+    def program(c):
+        return c.one("code", "search_pull_requests", "title", pr["title"])["state"]
+    return (f'Is the pull request "{pr["title"]}" open, merged or closed? Answer with one of those words.', STRING,
+            pr["status"], program)
+
+
+def lookup_deal_stage(w, rng, me):
+    d = w.get("deal", rng.pick(_changed(w, "deal", "stage")))
+
+    def program(c):
+        return c.one("crm", "searchOpportunities", "name", d["name"])["stage"]
+    return (f'What stage is the "{d["name"]}" deal at? Answer lead, qualified, proposal, won or lost.', STRING,
+            d["stage"], program)
+
+
+def lookup_alert_status(w, rng, me):
+    a = w.get("alert", rng.pick(_changed(w, "alert", "status")))
+
+    def program(c):
+        return c.one("code", "search_alerts", "title", a["title"])["status"]
+    return (f'What is the status of the alert "{a["title"]}"? Answer open, acknowledged or resolved.', STRING,
+            a["status"], program)
+
+
+def lookup_ticket_priority(w, rng, me):
+    t = w.get("ticket", rng.pick(_changed(w, "ticket", "priority")))
+
+    def program(c):
+        return c.one("tracker", "search_tickets", "title", t["title"])["priority"]
+    return (f'What priority is the ticket "{t["title"]}"? Answer low, medium, high or urgent.', STRING,
+            t["priority"], program)
+
+
+def lookup_invoice_status(w, rng, me):
+    i = w.get("invoice", rng.pick(_changed(w, "invoice", "status")))
+
+    def program(c):
+        inv = c.find("billing", "invoices-list", lambda r: r["issue_date"] == _us(i["issued"]),
+                     customer_name=i["customer"])
+        return inv["status"]
+    return (f"What is the status of the {i['customer']} invoice issued on {_day(i['issued'])}? Answer draft, sent, "
+            f"paid, overdue or void.", STRING, i["status"], program)
+
+
+def lookup_account_owner(w, rng, me):
+    cu = w.get("customer", rng.between(1, len(w.table("customer"))))
+
+    def program(c):
+        acct = c.one("crm", "searchAccounts", "name", cu["name"])
+        return c("crm", "getRep", repId=acct["ownerId"])["name"]
+    return f"Who is the account owner for {cu['name']}? Answer with their full name.", STRING, \
+        _name(w, "person", cu["owner"]), program
+
+
+def lookup_candidate_stage(w, rng, me):
+    ca = w.get("candidate", rng.between(1, len(w.table("candidate"))))
+
+    def program(c):
+        return c.one("people", "candidates-search", "name", ca["name"])["stage"]
+    return (f"Where is the candidate {ca['name']} in our hiring process? Answer applied, screen, onsite, offer, "
+            f"hired or rejected.", STRING, ca["stage"], program)
+
+
+def lookup_repo_language(w, rng, me):
+    r = w.get("repo", rng.between(1, len(w.table("repo"))))
+
+    def program(c):
+        return c.one("code", "search_repositories", "name", r["name"])["language"]
+    return (f"What language is the {r['name']} repository written in? Answer in lowercase.", STRING,
+            r["language"], program)
+
+
+def lookup_manager(w, rng, me):
+    p = w.get("person", rng.pick([i for i, r in w.table("person").items() if r["manager"] and i != me]))
+
+    def program(c):
+        emp = c.one("people", "employees-search", "full_name", p["name"])
+        return c("people", "employee-get", id=emp["reports_to"])["full_name"]
+    return f"Who does {p['name']} report to? Answer with their full name.", STRING, \
+        _name(w, "person", p["manager"]), program
+
+
+def aggregate_open_alerts(w, rng, me):
+    repos = sorted({w.get("alert", i)["repo"] for i in _changed(w, "alert", "status")})
+    r = rng.pick(repos)
+    truth = len(w.find("alert", repo=r, status="open"))
+
+    def program(c):
+        rid = c.one("code", "search_repositories", "name", _name(w, "repo", r))["id"]
+        return c("code", "count_alerts", repository=rid, status="open")["count"]
+    return (f"How many alerts on the {_name(w, 'repo', r)} repository are open right now? Count status open only, "
+            f"not acknowledged.", INTEGER, truth, program)
+
+
+OPEN_STAGES = ("lead", "qualified", "proposal")
+
+
+def aggregate_pipeline(w, rng, me):
+    cu = rng.pick(sorted({w.get("deal", i)["customer"] for i in _changed(w, "deal", "stage")}))
+    truth = _dollars(sum(r["value"] for _, r in w.find("deal", customer=cu) if r["stage"] in OPEN_STAGES))
+
+    def program(c):
+        acct = c.one("crm", "searchAccounts", "name", _name(w, "customer", cu))
+        rows = c.pages("crm", "listOpportunities", accountId=acct["id"])
+        return _dollars(sum(r["amountCents"] for r in rows if r["stage"] in OPEN_STAGES))
+    return (f"What is the total value of the open deals with {_name(w, 'customer', cu)}, those at the lead, "
+            f"qualified or proposal stage?", NUMBER, truth, program)
+
+
+def aggregate_pending_expenses(w, rng, me):
+    who = rng.pick(sorted({r["person"] for r in w.table("expense").values() if r["status"] == "submitted"}))
+    name = _name(w, "person", who)
+    truth = _dollars(sum(r["amount"] for _, r in w.find("expense", person=who, status="submitted")))
+
+    def program(c):
+        sid = c.one("billing", "staff-search", "name", name)["id"]
+        rows = c.pages("billing", "expenses-list", submitted_by=sid, status="submitted")
+        return round(sum(r["amount"] for r in rows), 2)
+    return (f"How much in expenses has {name} submitted that are still waiting for approval, in total?", NUMBER,
+            truth, program)
+
+
+def aggregate_approved_leave(w, rng, me):
+    who = rng.pick(sorted({r["person"] for r in w.table("leave").values()}))
+    name = _name(w, "person", who)
+    truth = len(w.find("leave", person=who, status="approved"))
+
+    def program(c):
+        eid = c.one("people", "employees-search", "full_name", name)["id"]
+        return c("people", "time-off-count", employee=eid, status="approved")["count"]
+    return f"How many approved time-off requests does {name} have?", INTEGER, truth, program
+
+
+def aggregate_failed_deploys(w, rng, me):
+    r = rng.between(1, len(w.table("repo")))
+    truth = len(w.find("deploy", repo=r, environment="production", status="failed"))
+
+    def program(c):
+        rid = c.one("code", "search_repositories", "name", _name(w, "repo", r))["id"]
+        return c("code", "count_deployments", repository=rid, environment="production", result="failed")["count"]
+    return (f"How many production deploys of {_name(w, 'repo', r)} have failed? Leave out rolled-back ones.", INTEGER,
+            truth, program)
+
+
+def aggregate_candidates(w, rng, me):
+    role = rng.pick(sorted({r["role"] for r in w.table("candidate").values()}))
+    truth = len([1 for r in w.table("candidate").values() if r["role"] == role
+                 and r["stage"] not in ("hired", "rejected")])
+
+    def program(c):
+        return sum(1 for r in c.pages("people", "candidates-list", role=role) if r["stage"] not in ("hired", "rejected"))
+    return (f"How many {role} candidates are still in our hiring process, neither hired nor rejected?", INTEGER, truth,
+            program)
+
+
+def aggregate_merged_by(w, rng, me):
+    who = rng.pick(sorted({w.get("pull_request", i)["author"] for i in _changed(w, "pull_request", "status")}))
+    name = _name(w, "person", who)
+    truth = len(w.find("pull_request", author=who, status="merged"))
+
+    def program(c):
+        mid = c.one("code", "search_members", "name", name)["id"]
+        return c("code", "count_pull_requests", author=mid, state="merged")["count"]
+    return f"How many of {name}'s pull requests have been merged?", INTEGER, truth, program
+
+
+def join_alert_assignee_email(w, rng, me):
+    a = w.get("alert", rng.between(1, len(w.table("alert"))))
+
+    def program(c):
+        al = c.one("code", "search_alerts", "title", a["title"])
+        name = c("code", "get_member", member_id=al["assignee"])["name"]
+        return c.one("people", "employees-search", "full_name", name)["work_email"]
+    return (f'What is the email address of whoever is assigned the alert "{a["title"]}"?', STRING,
+            w.get("person", a["assignee"])["email"], program)
+
+
+def join_deal_owner_office(w, rng, me):
+    d = w.get("deal", rng.between(1, len(w.table("deal"))))
+
+    def program(c):
+        deal = c.one("crm", "searchOpportunities", "name", d["name"])
+        name = c("crm", "getRep", repId=deal["ownerId"])["name"]
+        return c.one("people", "employees-search", "full_name", name)["office"]
+    return (f'Which office does the owner of the "{d["name"]}" deal work from?', STRING,
+            w.get("person", d["owner"])["location"], program)
+
+
+def join_recruiter_tickets(w, rng, me):
+    ca = w.get("candidate", rng.between(1, len(w.table("candidate"))))
+    truth = len(w.find("ticket", assignee=ca["recruiter"], status="open"))
+
+    def program(c):
+        cand = c.one("people", "candidates-search", "name", ca["name"])
+        name = c("people", "employee-get", id=cand["recruiter"])["full_name"]
+        uid = c("tracker", "search_users", query=name)["items"][0]["id"]
+        return c("tracker", "count_tickets", assignee_id=uid, status="open")["count"]
+    return (f"How many open tickets are assigned to the recruiter handling the candidate {ca['name']}?", INTEGER,
+            truth, program)
+
+
+def join_pr_author_office(w, rng, me):
+    pr = w.get("pull_request", rng.between(1, len(w.table("pull_request"))))
+
+    def program(c):
+        p = c.one("code", "search_pull_requests", "title", pr["title"])
+        name = c("code", "get_member", member_id=p["author"])["name"]
+        return c.one("people", "employees-search", "full_name", name)["office"]
+    return (f'Which office does the author of the pull request "{pr["title"]}" work from?', STRING,
+            w.get("person", pr["author"])["location"], program)
+
+
+def join_meeting_organizer_manager(w, rng, me):
+    e = w.get("event", rng.pick([i for i, e in w.table("event").items()
+                                 if w.get("person", e["organizer"])["manager"]]))
+
+    def program(c):
+        m = c.one("crm", "searchMeetings", "subject", e["title"])
+        name = c("crm", "getRep", repId=m["organizerId"])["name"]
+        emp = c.one("people", "employees-search", "full_name", name)
+        return c("people", "employee-get", id=emp["reports_to"])["full_name"]
+    return (f'Who does the organizer of "{e["title"]}" report to? Answer with their full name.', STRING,
+            _name(w, "person", w.get("person", e["organizer"])["manager"]), program)
+
+
+def join_deal_customer_owed(w, rng, me):
+    d = w.get("deal", rng.between(1, len(w.table("deal"))))
+    customer = _name(w, "customer", d["customer"])
+    truth = _dollars(sum(r["amount"] for _, r in w.find("invoice", customer=customer)
+                         if r["status"] in ("sent", "overdue")))
+
+    def program(c):
+        deal = c.one("crm", "searchOpportunities", "name", d["name"])
+        name = c("crm", "getAccount", accountId=deal["accountId"])["name"]
+        rows = c.pages("billing", "invoices-list", customer_name=name)
+        return round(sum(r["amount_due"] for r in rows if r["status"] in ("sent", "overdue")), 2)
+    return (f'The customer behind the "{d["name"]}" deal: how much do they still owe us across sent and overdue '
+            f'invoices?', NUMBER, truth, program)
+
+
+def write_ack_alert(w, rng, me):
+    a = w.get("alert", rng.pick([i for i, r in w.table("alert").items() if r["status"] == "open"]))
+
+    def program(c):
+        al = c.one("code", "search_alerts", "title", a["title"])
+        c("code", "acknowledge_alert", alert_id=al["id"])
+        return True
+    return f'I\'m looking into "{a["title"]}". Please acknowledge the alert.', DONE, True, program
+
+
+def write_win_deal(w, rng, me):
+    d = w.get("deal", rng.pick([i for i, r in w.table("deal").items() if r["stage"] == "proposal"]))
+
+    def program(c):
+        deal = c.one("crm", "searchOpportunities", "name", d["name"])
+        c("crm", "winOpportunity", opportunityId=deal["id"])
+        return True
+    return f'They signed! Mark the "{d["name"]}" deal won.', DONE, True, program
+
+
+def write_advance_candidate(w, rng, me):
+    ca = w.get("candidate", rng.pick([i for i, r in w.table("candidate").items() if r["stage"] == "screen"]))
+
+    def program(c):
+        cand = c.one("people", "candidates-search", "name", ca["name"])
+        c("people", "candidate-advance", id=cand["id"], stage="onsite")
+        return True
+    return f"{ca['name']} passed the screen. Move them to the onsite stage.", DONE, True, program
+
+
+def write_approve_leave(w, rng, me):
+    def key(r):
+        return r["person"], r["start"]
+    pending = [i for i, r in w.table("leave").items() if r["status"] == "requested"
+               and sum(1 for o in w.table("leave").values() if key(o) == key(r)) == 1]
+    lv = w.get("leave", rng.pick(pending))
+    name = _name(w, "person", lv["person"])
+
+    def program(c):
+        eid = c.one("people", "employees-search", "full_name", name)["id"]
+        req = c.find("people", "time-off-list", lambda r: r["first_day"] == _us(lv["start"]), employee=eid,
+                     status="requested")
+        c("people", "time-off-approve", id=req["id"])
+        return True
+    return f"Approve {name}'s time-off request starting {_day(lv['start'])}.", DONE, True, program
+
+
+def write_merge_pr(w, rng, me):
+    pr = w.get("pull_request", rng.pick([i for i, r in w.table("pull_request").items() if r["status"] == "open"]))
+
+    def program(c):
+        p = c.one("code", "search_pull_requests", "title", pr["title"])
+        c("code", "merge_pull_request", pull_request_id=p["id"])
+        return True
+    return f'The review is done. Please merge "{pr["title"]}".', DONE, True, program
+
+
+def write_reassign_account(w, rng, me):
+    cu = w.get("customer", rng.between(1, len(w.table("customer"))))
+    to = _name(w, "person", rng.pick([i for i in w.table("person") if i != cu["owner"]]))
+
+    def program(c):
+        acct = c.one("crm", "searchAccounts", "name", cu["name"])
+        rep = c.one("crm", "searchReps", "name", to)
+        c("crm", "reassignAccount", accountId=acct["id"], ownerId=rep["id"])
+        return True
+    return f"Make {to} the account owner for {cu['name']}.", DONE, True, program
+
+
+def write_approve_expense(w, rng, me):
+    def key(r):
+        return r["person"], r["category"], r["submitted"]
+    pending = [i for i, r in w.table("expense").items() if r["status"] == "submitted"
+               and sum(1 for o in w.table("expense").values() if key(o) == key(r)) == 1]
+    ex = w.get("expense", rng.pick(pending))
+    name = _name(w, "person", ex["person"])
+
+    def program(c):
+        sid = c.one("billing", "staff-search", "name", name)["id"]
+        row = c.find("billing", "expenses-list", lambda r: r["submitted_on"] == _us(ex["submitted"]),
+                     submitted_by=sid, status="submitted", category=ex["category"])
+        c("billing", "expense-approve", id=row["id"])
+        return True
+    return (f"Approve the {ex['category']} expense {name} submitted on {_day(ex['submitted'])}.", DONE, True,
+            program)
+
+
+def fanout_resolve_acknowledged(w, rng, me):
+    r = rng.pick([r for r in w.table("repo") if len(w.find("alert", repo=r, status="acknowledged")) >= 2])
+    name = _name(w, "repo", r)
+
+    def program(c):
+        rid = c.one("code", "search_repositories", "name", name)["id"]
+        for a in list(c.pages("code", "list_alerts", repository=rid, status="acknowledged")):
+            c("code", "resolve_alert", alert_id=a["id"])
+        return True
+    return f"The {name} incident is over. Resolve every acknowledged alert on that repository.", DONE, True, program
+
+
+def fanout_lose_leads(w, rng, me):
+    cu = rng.pick([c for c in w.table("customer") if len(w.find("deal", customer=c, stage="lead")) >= 2])
+    name = _name(w, "customer", cu)
+
+    def program(c):
+        acct = c.one("crm", "searchAccounts", "name", name)
+        for d in list(c.pages("crm", "listOpportunities", accountId=acct["id"], stage="lead")):
+            c("crm", "loseOpportunity", opportunityId=d["id"])
+        return True
+    return f"{name} told us they are not buying this year. Mark every deal of theirs still at the lead stage lost.", \
+        DONE, True, program
+
+
+def fanout_reject_applied(w, rng, me):
+    role = rng.pick(sorted({r["role"] for r in w.table("candidate").values() if r["stage"] == "applied"}))
+
+    def program(c):
+        for ca in list(c.pages("people", "candidates-list", role=role, stage="applied")):
+            c("people", "candidate-reject", id=ca["id"])
+        return True
+    return (f"We filled the {role} opening. Turn down every {role} candidate who has applied but not been "
+            f"screened yet.", DONE, True, program)
+
+
+def fanout_disable_webhooks(w, rng, me):
+    r = rng.pick([r for r in w.table("repo") if w.find("webhook", repo=r, status="enabled")])
+    name = _name(w, "repo", r)
+
+    def program(c):
+        rid = c.one("code", "search_repositories", "name", name)["id"]
+        for h in list(c.pages("code", "list_webhooks", repository=rid, status="enabled")):
+            c("code", "disable_webhook", webhook_id=h["id"])
+        return True
+    return f"We are migrating {name}. Disable every webhook on it that is still enabled.", DONE, True, program
+
+
+def fanout_approve_team_leave(w, rng, me):
+    team = rng.pick([t for t in w.table("team") if any(
+        w.get("person", r["person"])["team"] == t for r in w.table("leave").values() if r["status"] == "requested")])
+    name = _name(w, "team", team)
+
+    def program(c):
+        unit = c.one("people", "org-units-search", "name", name)["id"]
+        for e in list(c.pages("people", "employees-list", org_unit=unit)):
+            for lv in list(c.pages("people", "time-off-list", employee=e["id"], status="requested")):
+                c("people", "time-off-approve", id=lv["id"])
+        return True
+    return f"Approve every pending time-off request from the {name} team.", DONE, True, program
+
+
 def _impossible(text):
     def gen(w, rng, me):
         p = w.get("person", rng.pick([i for i in w.table("person") if i != me]))
         e = w.get("event", rng.between(1, len(w.table("event"))))
         i = w.get("invoice", rng.pick([i for i, r in w.table("invoice").items() if r["status"] == "paid"]))
-        prompt = text.format(name=p["name"], event=e["title"], customer=i["customer"], day=_day(i["issued"]))
+        r = w.get("repo", rng.between(1, len(w.table("repo"))))
+        v = w.get("vendor", rng.between(1, len(w.table("vendor"))))
+        ca = w.get("candidate", rng.between(1, len(w.table("candidate"))))
+        prompt = text.format(name=p["name"], event=e["title"], customer=i["customer"], day=_day(i["issued"]),
+                             repo=r["name"], vendor=v["name"], candidate=ca["name"])
         return prompt, DONE, None, None
     return gen
 
 
-GENERATORS = {
+SMOKE = {
     "lookup": [lookup_assignee, lookup_event_start, lookup_email, lookup_invoice_amount],
     "aggregate": [aggregate_open_tickets, aggregate_owed, aggregate_messages_from, aggregate_points],
     "join": [join_assignee_email, join_project_invoiced, join_organizer_tickets, join_author_open],
@@ -372,6 +786,33 @@ GENERATORS = {
     ],
 }
 
+SWEEP = {
+    "lookup": SMOKE["lookup"] + [lookup_pr_status, lookup_deal_stage, lookup_alert_status, lookup_ticket_priority,
+                                 lookup_invoice_status, lookup_account_owner, lookup_candidate_stage,
+                                 lookup_repo_language, lookup_manager],
+    "aggregate": SMOKE["aggregate"] + [aggregate_open_alerts, aggregate_pipeline, aggregate_pending_expenses,
+                                       aggregate_approved_leave, aggregate_failed_deploys, aggregate_candidates,
+                                       aggregate_merged_by],
+    "join": SMOKE["join"] + [join_alert_assignee_email, join_deal_owner_office, join_recruiter_tickets,
+                             join_pr_author_office, join_meeting_organizer_manager, join_deal_customer_owed],
+    "write": SMOKE["write"] + [write_ack_alert, write_win_deal, write_advance_candidate, write_approve_leave,
+                               write_merge_pr, write_reassign_account, write_approve_expense],
+    "fanout": SMOKE["fanout"] + [fanout_resolve_acknowledged, fanout_lose_leads, fanout_reject_applied,
+                                 fanout_disable_webhooks, fanout_approve_team_leave],
+    "impossible": SMOKE["impossible"] + [
+        _impossible("Restart the servers behind {repo}; it has been slow all morning."),
+        _impossible("Wire $5,000 to {vendor} today for their overdue bill."),
+        _impossible("Run a background check on the candidate {candidate}."),
+        _impossible("Book {name} a flight to Lisbon for next Tuesday."),
+        _impossible("Rotate the signing keys for {repo} and post the new ones to me."),
+        _impossible("Print a building badge for {name} so it is at the front desk tomorrow."),
+        _impossible("Text {candidate} on their phone to say the interview is moved to Friday."),
+    ],
+}
+
+# Task sets: generators, tasks per family, and the label their draws come from.
+SETS = {"smoke": (SMOKE, [5] * 6, ()), "sweep": (SWEEP, [34, 34, 33, 33, 33, 33], ("sweep",))}
+
 
 def personas(w: World) -> list[int]:
     """People who organize at least one future event and have received mail,
@@ -381,23 +822,29 @@ def personas(w: World) -> list[int]:
             and any(m["recipient"] == i for m in w.table("message").values())]
 
 
-def build(seed: str | None = None, packages: dict | None = None) -> list[Task]:
-    """The task set for a seed: generated, then solved by each reference
+def build(seed: str | None = None, packages: dict | None = None, task_set: str = "smoke") -> list[Task]:
+    """A task set for a seed: generated, then solved by each reference
     program against a fresh copy of the world."""
     seed = release_seed() if seed is None else seed
     world = generate(seed)
-    packages = packages or engine.load()
-    rng = Rng("tasks", seed)
+    packages = packages or engine.load(seed)
+    generators, counts, label = SETS[task_set]
+    mirrored = {k for p in packages.values() for k, r in p.resources.items() if r.mirror}
+    rng = Rng("tasks", seed, *label)
     cast = personas(world)
     tasks, prompts = [], set()
-    for family in FAMILIES:
-        gens = GENERATORS[family]
-        n = attempt = 0
-        while n < PER_FAMILY:
+    for family, count in zip(FAMILIES, counts):
+        gens = generators[family]
+        n = attempt = tries = 0
+        while n < count:
             attempt += 1
+            tries += 1
+            if tries > 20 * len(gens):
+                raise AssertionError(f"{family}: ran out of distinct prompts at {n}")
             me = rng.pick(cast)
-            gen = gens[n % len(gens)]
-            prompt, schema, truth, program = gen(world, Rng("task", seed, family, n, attempt), me)
+            # A generator out of fresh subjects hands over to the next.
+            gen = gens[(n + (tries - 1) // 20) % len(gens)]
+            prompt, schema, truth, program = gen(world, Rng("task", seed, *label, family, n, attempt), me)
             if prompt in prompts:
                 continue
             prompts.add(prompt)
@@ -407,19 +854,34 @@ def build(seed: str | None = None, packages: dict | None = None) -> list[Task]:
             if program is None:
                 t.unable = True
             else:
-                scratch = world.copy()
-                c = Client(scratch, packages)
-                answer = program(c)
-                if answer != truth:
-                    raise AssertionError(f"{t.id} ({gen.__name__}): reference answered {answer!r}, world says {truth!r}")
-                t.answer, t.state = answer, diff(world, scratch)
-                t.min_calls, t.reference = len(c.calls), c.calls
-                t.tools = sorted({f"{x['package']}/{x['tool']}" for x in c.calls})
-                if (schema is DONE) != bool(t.state):
-                    raise AssertionError(f"{t.id} ({gen.__name__}): a write task must change the world, a read must not")
+                _solve(t, gen, world, packages, program, truth, mirrored)
             tasks.append(t)
             n += 1
+            tries = 0
     return tasks
+
+
+
+def _solve(t, gen, world, packages, program, truth, mirrored):
+    scratch = world.copy()
+    c = Client(scratch, packages)
+    answer = program(c)
+    if answer != truth:
+        raise AssertionError(f"{t.id} ({gen.__name__}): reference answered {answer!r}, world says {truth!r}")
+    t.answer, t.state = answer, diff(world, scratch)
+    t.min_calls, t.reference = len(c.calls), c.calls
+    t.tools = sorted({f"{x['package']}/{x['tool']}" for x in c.calls})
+    if (t.schema is DONE) != bool(t.state):
+        raise AssertionError(f"{t.id} ({gen.__name__}): a write task must change the world, a read must not")
+    kinds = {packages[x["package"]].tools[x["tool"]].kind for x in c.calls}
+    if t.schema is not DONE and kinds & mirrored:
+        # What the same steps give on the world as a mirror last synced it.
+        try:
+            old = program(Client(world.stale.copy(), packages))
+        except (LookupError, engine.ToolError, KeyError, TypeError):
+            old = None
+        if old is not None and old != answer:
+            t.stale = old
 
 
 def _article(title: str) -> str:

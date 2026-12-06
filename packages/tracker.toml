@@ -1,3 +1,5 @@
+format = 1
+tier = "S"
 name = "tracker"
 title = "Tracker"
 description = "Issue tracking: tickets, the projects they belong to, teams and users."
@@ -12,7 +14,7 @@ errors = "object"
 
 [resources.ticket]
 fields = { title = "title", project = "project_id", assignee = "assignee_id", reporter = "reporter_id", status = "status", priority = "priority", created = "created_at", points = "points" }
-ops = ["list", "get", "search", "create", "update", "delete"]
+ops = ["list", "get", "search", "count", "create", "update", "delete"]
 filters = ["project", "assignee", "status", "priority"]
 search = ["title"]
 required = ["title", "project"]
@@ -22,22 +24,52 @@ actions = [
   { name = "close", set = { status = "closed" }, description = "Close a ticket." },
   { name = "reopen", set = { status = "open" }, description = "Reopen a closed ticket." },
   { name = "assign", params = ["assignee"], description = "Assign a ticket to a user." },
+  { name = "unassign", set = { assignee = "none" }, description = "Take a ticket off whoever has it." },
+  { name = "set_priority", params = ["priority"], description = "Change a ticket's priority." },
+  { name = "set_points", params = ["points"], description = "Re-estimate a ticket in story points." },
 ]
 
 [resources.project]
 fields = { name = "name", team = "team_id", status = "status", due = "due_date" }
-ops = ["list", "get", "create", "update"]
+ops = ["list", "get", "search", "count", "create", "update", "delete"]
+search = ["name"]
+actions = [{ name = "archive", set = { status = "done" }, description = "Mark a project done and archive it." }]
 filters = ["team", "status"]
 required = ["name", "team"]
 defaults = { status = "active" }
 
 [resources.team]
 fields = { name = "name", lead = "lead_id" }
-ops = ["list", "get"]
+ops = ["list", "get", "count"]
 
 [resources.person]
 noun = "user"
 fields = { name = "name", team = "team_id", title = "title" }
-ops = ["list", "get", "search"]
+ops = ["list", "get", "search", "count"]
 filters = ["team"]
 search = ["name"]
+
+[resources.label]
+fields = { name = "name", color = "color", project = "project_id" }
+ops = ["list", "get", "count", "create", "update", "delete"]
+filters = ["project"]
+required = ["name", "project"]
+
+[resources.sprint]
+fields = { name = "name", project = "project_id", start = "start_date", end = "end_date", status = "status" }
+ops = ["list", "get", "count", "create", "update"]
+filters = ["project", "status"]
+required = ["name", "project", "start", "end"]
+defaults = { status = "planned" }
+actions = [
+  { name = "start", set = { status = "active" }, description = "Start a planned sprint." },
+  { name = "close", set = { status = "closed" }, description = "Close a sprint." },
+]
+
+[resources.pull_request]
+mirror = true
+noun = "linked_pr"
+fields = { title = "title", repo = "repo_id", author = "author_id", status = "state" }
+filters = ["status", "author"]
+search = ["title"]
+describe = { list = "Pull requests linked to tickets, as last synced from code review. Returns up to 20 at a time; pass next_cursor back as cursor for more." }

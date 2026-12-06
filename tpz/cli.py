@@ -2,6 +2,7 @@ import argparse
 import json
 import sys
 
+from . import engine
 from . import tasks as T
 
 
@@ -12,8 +13,13 @@ def _provider(a):
     return make(a.provider, a.model, parse_opts(a.opt))
 
 
+def _packages(a):
+    return engine.load(T.release_seed(), a.mess, a.tier)
+
+
 def _tasks(a):
-    return T.select(T.build(), a.tasks.split(",") if a.tasks else None)
+    built = T.build(T.release_seed(), _packages(a), a.set)
+    return T.select(built, a.tasks.split(",") if a.tasks else None)
 
 
 def cmd_doctor(a):
@@ -22,14 +28,16 @@ def cmd_doctor(a):
 
 
 def cmd_tools(a):
-    from . import engine
-    for p in engine.load().values():
+    packages = _packages(a)
+    print(f"{sum(len(p.tools) for p in packages.values())} tools in {len(packages)} packages, "
+          f"tier {a.tier}, mess {a.mess}")
+    for p in packages.values():
         if a.package and p.name != a.package:
             continue
         print(f"{p.name}: {p.description} ({len(p.tools)} tools; "
               + ", ".join(f"{k} {v}" for k, v in p.style.items()) + ")")
         for t in p.tools.values():
-            print(f"  {t.name:<22} {t.description}")
+            print(f"  {t.name:<30} {t.description}")
             if a.schemas:
                 print("    " + json.dumps(t.input_schema))
 
@@ -41,7 +49,8 @@ def cmd_gen(a):
         return
     for t in ts:
         want = "unable" if t.unable else json.dumps(t.answer)
-        print(f"{t.id:<14} min {t.min_calls:>2} calls  {want[:40]:<40}  {t.prompt}")
+        twin = f"  (stale twin says {json.dumps(t.stale)[:30]})" if t.stale is not None else ""
+        print(f"{t.id:<14} min {t.min_calls:>2} calls  {want[:40]:<40}  {t.prompt}{twin}")
     print(f"{len(ts)} tasks, seed key {T.seed_key(T.release_seed())}", file=sys.stderr)
 
 
@@ -50,11 +59,15 @@ def cmd_verify(a):
     sys.exit(0 if verify(a.seeds.split(",") if a.seeds else None) else 1)
 
 
+def cmd_probe(a):
+    from .probe import probe
+    print(probe(T.release_seed(), tier=a.tier, task_set=a.set))
+
+
 def cmd_serve(a):
-    from . import engine
     from .server import Backend, Server
     from .world import generate
-    backend = Backend(generate(T.release_seed()), engine.load(), open_tokens=True)
+    backend = Backend(generate(T.release_seed()), _packages(a), open_tokens=True)
     with Server(backend, a.host, a.port) as s:
         print(f"Toolapalooza is serving. Any token works and gets its own fresh world:\n"
               f"  catalog  {s.catalog_url('play')}\n"
@@ -71,16 +84,17 @@ def cmd_run(a):
     from .harness import make
     from .run import run
     harness = make(a.harness, _provider(a), a.tools, a.model)
-    out = run(harness, _tasks(a), a.run, a.trials)
+    out = run(harness, _tasks(a), a.run, a.trials, mess=a.mess, tier=a.tier, task_set=a.set)
     print()
-    print(report(*load(str(out))))
+    print(report(*load(str(out)), base=load(a.base) if a.base else None))
     print(f"rows: {out / 'rows.jsonl'}")
 
 
 def cmd_score(a):
     from .analysis import load, report
+    base = load(a.base) if a.base else None
     for r in a.runs:
-        print(report(*load(r)))
+        print(report(*load(r), base=base))
 
 
 def cmd_compare(a):
@@ -98,6 +112,13 @@ def main(argv=None):
         s.add_argument("--model", help="model id (anthropic default claude-opus-5-5)")
         s.add_argument("--opt", action="append", metavar="KEY=VALUE", help="provider option; repeatable")
 
+    def bench_args(s, sets=True):
+        s.add_argument("--mess", type=int, choices=range(4), default=3, help="planted mess, 0 (none) to 3 (default)")
+        s.add_argument("--tier", default="S", choices=engine.TIERS, help="catalog size tier (default S)")
+        if sets:
+            s.add_argument("--set", default="sweep", choices=sorted(T.SETS),
+                           help="task set: sweep (200 tasks, default) or smoke (30)")
+
     s = sub.add_parser("doctor", help="check this machine can run everything")
     provider_args(s)
     s.set_defaults(fn=cmd_doctor)
@@ -105,20 +126,27 @@ def main(argv=None):
     s = sub.add_parser("tools", help="list the packages and their tools")
     s.add_argument("package", nargs="?")
     s.add_argument("--schemas", action="store_true")
+    bench_args(s, sets=False)
     s.set_defaults(fn=cmd_tools)
 
     s = sub.add_parser("gen", help="list the tasks for this seed")
     s.add_argument("--tasks", help="comma-separated id prefixes: lookup, join-0, ...")
     s.add_argument("--json", action="store_true", help="full task records, reference programs included")
+    bench_args(s)
     s.set_defaults(fn=cmd_gen)
 
     s = sub.add_parser("verify", help="check every reference program, here and over the wire")
     s.add_argument("--seeds", help="comma-separated seeds (default: TPZ_SEED and three others)")
     s.set_defaults(fn=cmd_verify)
 
+    s = sub.add_parser("probe", help="without a model: how well BM25 finds each task's tools, by mess level")
+    bench_args(s)
+    s.set_defaults(fn=cmd_probe)
+
     s = sub.add_parser("serve", help="serve the backend to explore by hand or with any MCP client")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=7341)
+    bench_args(s, sets=False)
     s.set_defaults(fn=cmd_serve)
 
     s = sub.add_parser("run", help="run a harness on the tasks and score it")
@@ -127,11 +155,14 @@ def main(argv=None):
     s.add_argument("--tasks", help="comma-separated id prefixes")
     s.add_argument("--trials", type=int, default=1)
     s.add_argument("--run", help="run id; rerunning one resumes it")
+    s.add_argument("--base", help="an oracle run on the same seed, set, mess and model, for token resistance")
+    bench_args(s)
     provider_args(s)
     s.set_defaults(fn=cmd_run)
 
     s = sub.add_parser("score", help="report on runs")
     s.add_argument("runs", nargs="+")
+    s.add_argument("--base", help="an oracle run on the same seed, set, mess and model, for token resistance")
     s.set_defaults(fn=cmd_score)
 
     s = sub.add_parser("compare", help="compare two runs, paired by task")

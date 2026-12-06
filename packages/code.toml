@@ -1,0 +1,93 @@
+format = 1
+tier = "S"
+name = "code"
+title = "Code"
+description = "Source repositories, pull requests, deploys, production alerts and webhooks."
+
+[style]
+naming = "snake"
+ids = "numeric"
+dates = "iso"
+paging = "cursor"
+page_size = 30
+errors = "object"
+
+[resources.repo]
+noun = "repository"
+plural = "repositories"
+fields = { name = "name", team = "owner_team", language = "language", visibility = "visibility", stars = "stars", created = "created_on" }
+ops = ["list", "get", "search", "count", "create", "update", "delete"]
+filters = ["team", "language", "visibility"]
+search = ["name"]
+required = ["name", "team"]
+writable = ["name", "team", "language", "visibility"]
+defaults = { visibility = "internal", stars = 0, created = "now", language = "python" }
+actions = [{ name = "make_private", set = { visibility = "private" }, description = "Restrict a repository to its team." }]
+
+[resources.pull_request]
+fields = { title = "title", repo = "repository", author = "author", reviewer = "reviewer", status = "state", created = "opened_at", additions = "lines_added" }
+ops = ["list", "get", "search", "count", "create", "update", "delete"]
+filters = ["repo", "author", "reviewer", "status"]
+search = ["title"]
+required = ["title", "repo", "author"]
+writable = ["title", "reviewer"]
+defaults = { status = "open", created = "now", additions = 0 }
+actions = [
+  { name = "merge", set = { status = "merged" }, description = "Merge an open pull request." },
+  { name = "close", set = { status = "closed" }, description = "Close a pull request without merging it." },
+  { name = "request_review", params = ["reviewer"], description = "Ask someone to review a pull request." },
+]
+
+[resources.deploy]
+noun = "deployment"
+fields = { repo = "repository", version = "version", environment = "environment", status = "result", started = "started_at", deployer = "triggered_by" }
+ops = ["list", "get", "search", "count", "create"]
+verbs = { create = "trigger" }
+filters = ["repo", "environment", "status", "deployer"]
+search = ["version"]
+required = ["repo", "version", "environment", "deployer"]
+writable = ["repo", "version", "environment", "deployer"]
+defaults = { status = "succeeded", started = "now" }
+describe = { create = "Deploy a version of a repository to an environment." }
+
+[resources.alert]
+fields = { title = "title", repo = "repository", severity = "severity", status = "status", opened = "opened_at", assignee = "assignee" }
+ops = ["list", "get", "search", "count", "create", "update", "delete"]
+filters = ["repo", "severity", "status", "assignee"]
+search = ["title"]
+required = ["title", "repo", "severity"]
+writable = ["title", "repo", "severity", "assignee"]
+defaults = { status = "open", opened = "now" }
+actions = [
+  { name = "acknowledge", set = { status = "acknowledged" }, description = "Acknowledge an alert so on-call knows someone is on it." },
+  { name = "resolve", set = { status = "resolved" }, description = "Resolve an alert." },
+  { name = "assign", params = ["assignee"], description = "Hand an alert to someone." },
+  { name = "escalate", set = { severity = "critical" }, description = "Raise an alert to critical." },
+]
+
+[resources.webhook]
+fields = { url = "url", repo = "repository", event = "event", status = "status" }
+ops = ["list", "get", "search", "count", "create", "update", "delete"]
+filters = ["repo", "event", "status"]
+search = ["url"]
+required = ["url", "repo", "event"]
+defaults = { status = "enabled" }
+actions = [
+  { name = "enable", set = { status = "enabled" }, description = "Turn a webhook on." },
+  { name = "disable", set = { status = "disabled" }, description = "Turn a webhook off." },
+]
+
+[resources.person]
+noun = "member"
+fields = { name = "name", team = "team", title = "title" }
+ops = ["list", "get", "search", "count"]
+filters = ["team"]
+search = ["name"]
+
+[resources.ticket]
+mirror = true
+noun = "issue"
+fields = { title = "title", status = "status", assignee = "assignee", priority = "priority", points = "points" }
+filters = ["status", "assignee", "priority"]
+search = ["title"]
+describe = { list = "Issues mirrored from the tracker for linking in pull requests. Returns up to 30 at a time; pass next_cursor back as cursor for more." }

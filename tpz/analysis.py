@@ -70,6 +70,9 @@ def summary(rows: list[dict]) -> dict:
         "seconds_per_task": sum(r["seconds"] for r in scored) / n,
         "families": {},
     }
+    traps = [r for r in scored if r.get("twin_trap")]
+    out["twin_traps"] = len(traps)
+    out["wrong_twin"] = sum(r["wrong_twin"] for r in traps) / len(traps) if traps else None
     for fam in FAMILIES:
         fr = [r for r in scored if r["family"] == fam]
         if fr:
@@ -80,18 +83,39 @@ def summary(rows: list[dict]) -> dict:
     return out
 
 
+def _tokens(r) -> int:
+    return r["tokens_input"] + r["tokens_output"] + r["tokens_cache_read"] + r["tokens_cache_write"]
+
+
+def token_resistance(rows: list[dict], base: list[dict]) -> list[float]:
+    """Per task, tokens spent over what the base run (the oracle on the same
+    seed, mess and model) spent, on tasks both runs got right."""
+    def spent(rs):
+        acc = defaultdict(list)
+        for r in rs:
+            if r["ended"] != "harness_error" and r["success"] and _tokens(r):
+                acc[r["task"]].append(_tokens(r))
+        return {t: sum(v) / len(v) for t, v in acc.items()}
+    mine, floor = spent(rows), spent(base)
+    return [mine[t] / floor[t] for t in sorted(mine.keys() & floor.keys())]
+
+
+BASE_KEYS = ("seed_key", "set", "mess", "tier", "model")
+
+
 def _f(x, digits=2, pct=False):
     if x is None:
         return "-"
     return f"{100 * x:.0f}%" if pct else f"{x:.{digits}f}"
 
 
-def report(meta: dict, rows: list[dict]) -> str:
+def report(meta: dict, rows: list[dict], base: tuple[dict, list] | None = None) -> str:
     s = summary(rows)
     lo, hi = s["success_ci"]
     lines = [f"# {meta.get('run')}", "",
              f"harness `{meta.get('harness')}`, model `{meta.get('model')}`, track {meta.get('track', 'stateless')}, "
-             f"commit {meta.get('commit', '?')}, seed key {meta.get('seed_key', '?')}"
+             f"set {meta.get('set', 'smoke')}, mess {meta.get('mess', 0)}, tier {meta.get('tier', 'S')} "
+             f"({meta.get('tools', '?')} tools), commit {meta.get('commit', '?')}, seed key {meta.get('seed_key', '?')}"
              + (" (public seed: not an official result)" if meta.get("public_seed") else ""), "",
              f"**Success {_f(s['success'], pct=True)}** (95% CI {_f(lo, pct=True)} to {_f(hi, pct=True)}) "
              f"over {len(by_task(rows))} tasks, {s['rows']} rows"
@@ -99,6 +123,8 @@ def report(meta: dict, rows: list[dict]) -> str:
              "| Metric | Value |", "|---|---|",
              f"| Call resistance, median | {_f(s['call_resistance_median'])} |",
              f"| Call resistance, p90 | {_f(s['call_resistance_p90'])} |",
+             *_token_lines(meta, rows, base),
+             f"| Wrong-twin answers | {_f(s['wrong_twin'], pct=True)} of {s['twin_traps']} twin-trap rows |",
              f"| False completion | {_f(s['false_completion'], pct=True)} |",
              f"| Calls per task | {_f(s['calls_per_task'], 1)} |",
              f"| Failed calls | {_f(s['failed_call_share'], pct=True)} |",
@@ -114,6 +140,19 @@ def report(meta: dict, rows: list[dict]) -> str:
     if failed:
         lines += ["", "Failed: " + ", ".join(failed)]
     return "\n".join(lines) + "\n"
+
+
+def _token_lines(meta, rows, base) -> list[str]:
+    if base is None:
+        return ["| Token resistance | - (name an oracle run with --base) |"]
+    bmeta, brows = base
+    off = [k for k in BASE_KEYS if bmeta.get(k) != meta.get(k)]
+    if off:
+        raise SystemExit(f"base run {bmeta.get('run')} differs in {', '.join(off)}; token resistance needs the "
+                         f"oracle on the same seed, set, mess, tier and model")
+    tr = token_resistance(rows, brows)
+    return [f"| Token resistance, median | {_f(median(tr))} over {len(tr)} tasks, vs {bmeta.get('run')} |",
+            f"| Token resistance, p90 | {_f(percentile(tr, 0.9))} |"]
 
 
 def compare(a: tuple[dict, list], b: tuple[dict, list]) -> str:
@@ -138,4 +177,5 @@ def compare(a: tuple[dict, list], b: tuple[dict, list]) -> str:
         f"| Call resistance, median | {_f(ta['call_resistance_median'])} | {_f(tb['call_resistance_median'])} |",
         f"| Tokens per task | {_f(ta['tokens_per_task'], 0)} | {_f(tb['tokens_per_task'], 0)} |",
         f"| False completion | {_f(ta['false_completion'], pct=True)} | {_f(tb['false_completion'], pct=True)} |",
+        f"| Wrong-twin answers | {_f(ta['wrong_twin'], pct=True)} | {_f(tb['wrong_twin'], pct=True)} |",
     ]) + "\n"
