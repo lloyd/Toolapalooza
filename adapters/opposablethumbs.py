@@ -31,6 +31,24 @@ def last_json(text):
     return None
 
 
+def traced_tokens(traces):
+    """Tokens every session in the run spent, subagents and tier-two chests
+    included, from the turn.ended events in its traces; None without traces."""
+    total, seen = [0, 0, 0], False
+    for f in sorted(traces.glob("*.jsonl")):
+        for line in f.read_text().splitlines():
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if e.get("kind") == "turn.ended":
+                seen = True
+                total[0] += e.get("tokens_in", 0)
+                total[1] += e.get("tokens_out", 0)
+                total[2] += e.get("cached", 0)
+    return tuple(total) if seen else None
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--thumbs", default="thumbs")
@@ -55,14 +73,15 @@ def main():
             cmd += (["--profile", a.profile] if a.profile else []) + ["run", "--json", "--cwd", d] + a.extra
             prompt = msg["prompt"] + ASK % json.dumps(msg["schema"])
             out = subprocess.run(cmd + ["-"], input=prompt, capture_output=True, text=True, timeout=590)
+            spent = traced_tokens(Path(d) / "traces")
         sys.stderr.write(out.stderr[-2000:])
         try:
             turn = json.loads(out.stdout.strip().splitlines()[-1])
         except (IndexError, json.JSONDecodeError):
             print(json.dumps({"error": f"thumbs exited {out.returncode} without a JSON turn"}), flush=True)
             continue
-        usage = {"input": turn.get("tokens_in", 0) - turn.get("cached", 0), "output": turn.get("tokens_out", 0),
-                 "cache_read": turn.get("cached", 0), "cache_write": 0}
+        t_in, t_out, cached = spent or (turn.get("tokens_in", 0), turn.get("tokens_out", 0), turn.get("cached", 0))
+        usage = {"input": t_in - cached, "output": t_out, "cache_read": cached, "cache_write": 0}
         for k in totals:
             totals[k] += usage[k]
         reply = last_json(turn.get("text", "")) or {"error": "no JSON answer in the reply"}
