@@ -30,7 +30,7 @@ def surface(packages: dict) -> dict:
     d = {k: [] for k in ("objects_per_namespace", "tools_per_namespace", "tools_per_object", "description_words",
                          "description_characters", "definition_tokens", "domain_parameters",
                          "required_parameters")}
-    ops, verbs, missing, names, n = {}, {}, 0, 0, 0
+    ops, verbs, missing, names, n, bare, dry = {}, {}, 0, 0, 0, 0, 0
     for p in packages.values():
         per = {}
         for t in p.tools.values():
@@ -40,26 +40,29 @@ def surface(packages: dict) -> dict:
             d["description_characters"].append(len(t.description))
             d["definition_tokens"].append(len(json.dumps(t.definition())) // 4)
             props = t.input_schema.get("properties", {})
-            d["domain_parameters"].append(len([k for k in props if k not in PAGING and k not in t.ignored]))
+            d["domain_parameters"].append(len([k for k in props if k not in PAGING and (k in t.flags or k not in t.ignored)]))
             d["required_parameters"].append(len(t.input_schema.get("required", [])))
             kind = "read" if t.op in READ_OPS else "update" if t.op in ("update", "action") else t.op
             ops[kind] = ops.get(kind, 0) + 1
             v = verb_of(p, t)
             verbs[v] = verbs.get(v, 0) + 1
             missing += not t.description
+            bare += not t.input_schema.get("required")
+            dry += bool(t.dry)
             names += len(f"{p.name}.{t.name}")
         d["objects_per_namespace"].append(len(per))
         d["tools_per_namespace"].append(len(p.tools))
         d["tools_per_object"] += list(per.values())
     return {"namespaces": len(packages), "object_types": len(d["tools_per_object"]), "tools": n,
             "distinct_verbs": len(verbs), "definition_tokens_total": sum(d["definition_tokens"]),
-            "name_tokens_total": names // 4, "missing_description": missing / n, "distributions": d,
+            "name_tokens_total": names // 4, "missing_description": missing / n,
+            "flags": {"no_required_parameter": bare / n, "dry_run": dry / n}, "distributions": d,
             "operations": {k: v / n for k, v in ops.items()}, "verbs": {k: v / n for k, v in verbs.items()}}
 
 
 def usage(tasks: list) -> dict:
     return {"calls": [len(t.reference) for t in tasks],
-            "distinct_commands": [len({(c[0], c[1]) if isinstance(c, (list, tuple)) else str(c) for c in t.reference})
+            "distinct_commands": [len({(c["package"], c["tool"]) for c in t.reference})
                                   for t in tasks]}
 
 
@@ -85,6 +88,8 @@ def shape(packages: dict, tasks: list, name: str = "enterprise", label: str = ""
     lines += ["", "| Share of tools | Profile | Catalog |", "|---|---|---|"]
     for k, v in want["operations"].items():
         lines.append(f"| {k.capitalize()} | {v:.1%} | {got['operations'].get(k, 0):.1%} |")
+    for k in ("no_required_parameter", "dry_run"):
+        lines.append(f"| {k.replace('_', ' ').capitalize()} | {want['flags'][k]:.1%} | {got['flags'][k]:.1%} |")
     for k, v in list(want["verbs"].items())[:8]:
         lines.append(f"| Verb `{k}` | {v:.1%} | {got['verbs'].get(k, 0):.1%} |")
     top = sum(got["verbs"].get(k, 0) for k in want["verbs"])

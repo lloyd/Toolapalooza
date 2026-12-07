@@ -305,6 +305,11 @@ FILLER = ["Requires an authenticated caller.", "Access is limited to what the ca
           "This command was generated from the service definition and is kept in step with it."]
 
 
+FLAG_NAMES = ["reason", "request_id", "timeout_seconds", "no_cache", "trace", "profile", "retries", "quiet",
+              "change_ticket", "priority_class", "caller", "cost_center", "deadline_ms", "debug", "cluster", "wait",
+              "oncall_override", "experiment", "max_staleness_seconds", "span_parent"]
+
+
 def profile(name: str = "enterprise") -> dict:
     import tomllib
     return tomllib.loads((PROFILES / f"{name}.toml").read_text())
@@ -352,7 +357,8 @@ def _verb(rng, op: str, taken: set, tail: str = "") -> str:
             return verb
     for _ in range(40):
         verb = rng.pick(VERBS[op]) + (f"_{tail}" if tail else "")
-        verb += f"_{rng.pick(MODIFIERS)}" if not tail and rng.chance(0.6) else ""
+        verb += f"_{rng.pick(MODIFIERS)}" if rng.chance(0.3 if tail else 0.85) else ""
+        verb += f"_{rng.pick(MODIFIERS)}" if rng.chance(0.2) else ""
         if verb not in taken:
             taken.add(verb)
             return verb
@@ -361,7 +367,7 @@ def _verb(rng, op: str, taken: set, tail: str = "") -> str:
     return verb
 
 
-def _object(rng, kind, noun, title, want: int, scope: str, share: float, shares: dict, words_at) -> dict:
+def _object(rng, kind, noun, title, want: int, scope: str, share: float, shares: dict, words_at, params_at) -> dict:
     """One object type with about `want` tools, their kinds in the profile's mix."""
     schema = SCHEMA[kind]
     keep = [f for f in schema if rng.chance(0.7)] or list(schema)[:2]
@@ -375,8 +381,9 @@ def _object(rng, kind, noun, title, want: int, scope: str, share: float, shares:
     text = {"noun": noun.replace("_", " "), "plural": plural.replace("_", " "), "title": title}
     text["Plural"] = text["plural"].capitalize()
     ops, verbs, actions, lists, taken = [], {}, [], [], set()
-    create = shares["create"] / (1 - SCOPED)  # only a namespace that holds everything can make a record
-    kinds = [("read", shares["read"]), ("update", shares["update"] + shares.get("mutate", 0)),
+    create = shares["create"] * 1.6  # one to an object at most, so offered more often than it lands
+    # Reads run out on a big object and its later tools become updates, so updates are offered less often.
+    kinds = [("read", shares["read"] + 0.1), ("update", shares["update"] + shares.get("mutate", 0) - 0.1),
              ("create", create), ("delete", shares["delete"])]
     for _ in range(want):
         u, at, pick = _unit(rng) * sum(w for _, w in kinds), 0.0, "read"
@@ -385,7 +392,7 @@ def _object(rng, kind, noun, title, want: int, scope: str, share: float, shares:
             if u < at:
                 pick = k
                 break
-        if mirror or (pick == "create" and (scope or "create" in ops)) or (pick == "delete" and "delete" in ops):
+        if mirror or (pick == "create" and "create" in ops) or (pick == "delete" and "delete" in ops):
             pick = "read"
         left = [op for op in reads if op not in ops]
         if pick == "read" and not left:
@@ -445,6 +452,21 @@ def _object(rng, kind, noun, title, want: int, scope: str, share: float, shares:
         r["describe"] = describe
     if notes:
         r["notes"] = notes
+    # Handling flags, until each tool takes about as many parameters as the profile's do.
+    writes = ("create", "update", "delete")
+    r["dry_run"], r["explain"] = rng.chance(0.95), True
+    have = {op: len(r["filters"]) + (op == "search") for op in ("list", "search", "count")}
+    have |= {"get": 1, "delete": 1 + r["dry_run"], "create": len(keep) + r["dry_run"],
+             "update": 1 + len(keep) + r["dry_run"]}
+    have |= {a["name"]: 1 + len(a.get("params", [])) + r["dry_run"] for a in actions}
+    have |= {x["name"]: max(0, len(r["filters"]) - 1) for x in lists}
+    flags = {}
+    for key in ops + [a["name"] for a in actions + lists]:
+        more = min(len(FLAG_NAMES), round(params_at(_unit(rng)))) - have[key]
+        if more > 0:
+            flags[key] = rng.sample(FLAG_NAMES, more)
+    if flags:
+        r["flags"] = flags
     return r
 
 
@@ -457,6 +479,7 @@ def enterprise(name: str = "enterprise") -> tuple:
     bend = {k: fit_tail(dist[k], means[k], 0 if k == "description_words" else 1,
                         300 if k == "description_words" else float("inf"))
             for k in ("objects_per_namespace", "tools_per_object", "description_words")}
+    bend["domain_parameters"] = fit_tail(dist["domain_parameters"], means["domain_parameters"], 0, len(FLAG_NAMES))
     areas = [a for a in AREAS if len(a[2]) < len(SCHEMA)]
     taken = {s["name"] for s in specs()} | {"workspace", "tracker", "people", "billing", "code", "crm"}
     out = []
@@ -490,7 +513,8 @@ def enterprise(name: str = "enterprise") -> tuple:
             want = max(1, round(through(dist["tools_per_object"], _unit(r), bend["tools_per_object"])))
             scope = q if q in VIEWS else (ns if scoped else "")
             resources[noun] = _object(r, kind, noun, title, want, scope, VIEW_SHARE_X if q in VIEWS else share,
-                                      shares, lambda u: through(dist["description_words"], u, bend["description_words"]))
+                                      shares, lambda u: through(dist["description_words"], u, bend["description_words"]),
+                                      lambda u: through(dist["domain_parameters"], u, bend["domain_parameters"]))
         out.append({"format": 1, "tier": "X", "name": ns, "title": title,
                     "description": about + (" Holds only the records this group works with." if scoped else ""),
                     "mess": {"missing_description": 0.05, "autogen_description": 0.08},

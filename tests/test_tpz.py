@@ -294,6 +294,42 @@ class Scale(unittest.TestCase):
                         self.assertLessEqual(total, len(w.table(res.kind)))
         self.assertEqual(seen, {"fixed", "scoped"})
 
+    def test_flags_dry_runs_and_making_a_record_inside_a_slice(self):
+        spec = {"format": 1, "tier": "X", "name": "grp", "style": {"naming": "kebab"}, "resources": {"ticket": {
+            "kind": "ticket", "fields": {"title": "title", "status": "status"}, "ops": ["list", "create", "update"],
+            "required": ["title"], "view": "grp", "share": 0.0, "dry_run": True, "explain": True,
+            "flags": {"update": ["reason", "timeout_seconds"], "list": ["no_cache"]}}}}
+        p, w = engine.Package(spec), WORLD.copy()
+        update = p.tools["ticket-update"].definition()["inputSchema"]["properties"]
+        self.assertEqual(update["dry_run"]["type"], "boolean")
+        self.assertIn("audit log", update["reason"]["description"])
+        self.assertIn("description", update["title"])
+        self.assertNotIn("dry_run", p.tools["tickets-list"].definition()["inputSchema"]["properties"])
+        self.assertEqual(p.call(w, "tickets-list", {"no_cache": True})["items"], [])  # the slice is empty
+        before = w.canonical()
+        made = p.call(w, "ticket-create", {"title": "Dry", "dry_run": True})
+        self.assertTrue(made["dry_run"])
+        self.assertEqual(w.canonical(), before)
+        made = p.call(w, "ticket-create", {"title": "Wet"})
+        self.assertEqual([r["title"] for r in p.call(w, "tickets-list", {})["items"]], ["Wet"])
+        out = p.call(w, "ticket-update", {"id": made["id"], "status": "closed", "reason": "tidy", "dry_run": True})
+        self.assertEqual((out["status"], p.call(w, "tickets-list", {})["items"][0]["status"]), ("closed", None))
+        with self.assertRaises(ValueError):
+            engine.Package(spec | {"resources": {"ticket": spec["resources"]["ticket"] | {"flags": {"list": ["x"]}}}})
+
+    def test_the_tail_set_is_long_bulk_work_that_solves(self):
+        tail = tasks.build("dev", MESSY, "tail")
+        calls = sorted(t.min_calls for t in tail)
+        self.assertEqual((len(tail), tail[0].id), (40, "tail-aggregate-01"))
+        self.assertGreaterEqual(calls[len(calls) // 2], 12)
+        self.assertGreaterEqual(calls[int(0.9 * len(calls))], 22)  # the profile's 90th percentile
+        self.assertTrue(all(t.state for t in tail if t.family == "fanout"))
+        self.assertEqual(len({t.prompt for t in tail}), 40)
+        with tempfile.TemporaryDirectory() as d:
+            out = run(harness.make("reference", None), tail[-3:], "tail", out_dir=Path(d), seed="dev", quiet=True,
+                      mess=3, task_set="tail")
+            self.assertTrue(all(r["success"] and r["calls"] == r["min_calls"] for r in load(str(out))[1]))
+
     def test_one_endpoint_serves_every_namespace(self):
         backend = Backend(WORLD, PACKAGES)
         with Server(backend) as server:

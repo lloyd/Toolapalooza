@@ -160,7 +160,7 @@ def cmd_seed(a):
 def cmd_shape(a):
     from .shape import shape
     packages = engine.load(T.release_seed(), a.mess, a.tier)
-    tasks = T.build(T.release_seed(), packages, a.set)
+    tasks = [t for name in a.set.split("+") for t in T.build(T.release_seed(), packages, name)]
     print(shape(packages, tasks, a.profile, f" at tier {a.tier}, mess {a.mess},"))
 
 
@@ -308,7 +308,7 @@ def main(argv=None):
     s = sub.add_parser("shape", help="a tier and a task set beside a measured profile of a real tool surface")
     s.add_argument("--tier", default="X", choices=engine.TIERS)
     s.add_argument("--mess", type=int, default=3, choices=(0, 1, 2, 3))
-    s.add_argument("--set", default="sweep", choices=("smoke", "streams", "sweep"))
+    s.add_argument("--set", default="sweep+tail", choices=sorted(T.SETS) + ["sweep+tail"])
     s.add_argument("--profile", default="enterprise")
     s.set_defaults(fn=cmd_shape)
     s = sub.add_parser("probe", help="without a model: how well BM25 finds each task's tools, by mess level")

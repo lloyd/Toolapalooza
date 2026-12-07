@@ -128,10 +128,13 @@ class World:
     def __init__(self, data: dict, stale: "World | None" = None):
         self.data = data
         self.stale = stale
+        self.fresh = set()  # (type, id) of records made in this copy: a view shows its own makings
 
     def copy(self) -> "World":
         """A copy to change. Its stale view is shared: mirrors never write."""
-        return World(copy.deepcopy(self.data), self.stale)
+        w = World(copy.deepcopy(self.data), self.stale)
+        w.fresh = set(self.fresh)
+        return w
 
     def table(self, kind: str) -> dict:
         return self.data[kind]
@@ -151,6 +154,7 @@ class World:
     def insert(self, kind: str, record: dict) -> int:
         new = max(self.data[kind], default=0) + 1
         self.data[kind][new] = record
+        self.fresh.add((kind, new))
         return new
 
     def canonical(self) -> str:
