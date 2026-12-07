@@ -304,6 +304,13 @@ class Scale(unittest.TestCase):
             names = [t["name"] for t in m.tools()]
             self.assertEqual(len(names), cat["all"]["tools"])
             self.assertIn("tracker.search_tickets", names)
+            self.assertEqual(names, [t["name"] for t in Mcp(cat["all"]["mcp"]).tools()])
+            other = Backend(WORLD, engine.load("other"))
+            with Server(other) as second:
+                other.open("t1")
+                there = [t["name"] for t in Mcp(http_json(second.catalog_url("t1"))["all"]["mcp"]).tools()]
+            self.assertEqual(sorted(names), sorted(there))
+            self.assertNotEqual([n.split(".")[0] for n in names], [n.split(".")[0] for n in there])
             self.assertFalse(m.call("tracker.search_tickets", {"query": "a"})[1])
             self.assertTrue(m.call("nowhere.search_tickets", {"query": "a"})[1])
 
