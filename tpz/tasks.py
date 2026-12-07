@@ -1077,9 +1077,171 @@ SWEEP = {
     ],
 }
 
+# The long tail: bulk changes and audits at the scope of a project, a
+# repository or the whole company. No single call does any of them, so the
+# minimum runs from about ten calls to about eighty, as one real request in
+# five does (profiles/enterprise.toml).
+
+def _heavy(rng, options: list, size):
+    """One of the options, a bigger job more often than a smaller one: the tail is the point of the set."""
+    weights = [size(o) ** 2 for o in options]
+    at = rng.next() / 2 ** 64 * sum(weights)
+    for o, wt in zip(options, weights):
+        at -= wt
+        if at < 0:
+            return o
+    return options[-1]
+
+
+def tail_cancel_project(w, rng, me):
+    def live(p):
+        return [n for n, r in w.find("ticket", project=p) if r["status"] != "closed"]
+    proj = _heavy(rng, [p for p in sorted(w.table("project")) if len(live(p)) >= 6], lambda p: len(live(p)))
+    name = _name(w, "project", proj)
+
+    def program(c):
+        pid = c.one("tracker", "search_projects", "name", name)["id"]
+        for st in ("open", "in_progress"):
+            for t in list(c.pages("tracker", "list_tickets", project_id=pid, status=st)):
+                c("tracker", "close_ticket", ticket_id=t["id"])
+        return True
+    return (f"The {name} project is cancelled. Close every ticket in it that is not closed already, open or in "
+            f"progress.", DONE, True, program)
+
+
+def tail_reprioritize(w, rng, me):
+    moves = [("low", "medium"), ("medium", "high"), ("high", "urgent"), ("urgent", "high")]
+    scopes = [None] + sorted(w.table("project"))
+    def size(o):
+        return len([1 for r in w.table("ticket").values() if r["status"] == "open" and r["priority"] == o[0]
+                    and (o[2] is None or r["project"] == o[2])])
+    frm, to, proj = _heavy(rng, [o for o in ((a, b, p) for a, b in moves for p in scopes) if size(o) >= 6], size)
+    name = _name(w, "project", proj) if proj else None
+
+    def program(c):
+        where = {"project_id": c.one("tracker", "search_projects", "name", name)["id"]} if name else {}
+        for t in list(c.pages("tracker", "list_tickets", status="open", priority=frm, **where)):
+            c("tracker", "set_priority_ticket", ticket_id=t["id"], priority=to)
+        return True
+    scope = f"in the {name} project" if name else "across the whole company"
+    return (f"Planning reset: every open ticket {scope} that is {frm} priority should be {to} priority instead. "
+            f"Change them all. Leave tickets that are in progress as they are.", DONE, True, program)
+
+
+def tail_alert_sweep(w, rng, me):
+    steps = [("open", "acknowledge_alert", "Acknowledge every open {sev}alert{where} so the pager goes quiet."),
+             ("acknowledged", "resolve_alert", "The incidents are over: resolve every acknowledged {sev}alert{where}.")]
+    def size(o):
+        return len([1 for r in w.table("alert").values() if r["status"] == o[0]
+                    and (o[3] is None or r["severity"] == o[3])])
+    st, tool, text, sev = _heavy(rng, [o for o in ((a, b, t, sv) for a, b, t in steps
+                                                   for sv in (None, "low", "medium", "high", "critical"))
+                                       if size(o) >= 5], size)
+
+    def program(c):
+        where = {"severity": sev} if sev else {}
+        for a in list(c.pages("code", "list_alerts", status=st, **where)):
+            c("code", tool, alert_id=a["id"])
+        return True
+    return (text.format(sev=f"{sev}-severity " if sev else "", where="" if sev else ", whatever its severity"),
+            DONE, True, program)
+
+
+def tail_invoice_writeoff(w, rng, me):
+    st, text = rng.pick([o for o in [("draft", "The draft invoices were all raised in error. Void every draft invoice."),
+                         ("overdue", "Finance is writing off the bad debt: void every overdue invoice."),
+                         ("sent", "We are reissuing this month's bills: void every invoice that is sent but not "
+                                  "yet overdue or paid.")] if len(w.find("invoice", status=o[0])) >= 2])
+
+    def program(c):
+        for inv in list(c.pages("billing", "invoices-list", status=st)):
+            c("billing", "invoice-void", id=inv["id"])
+        return True
+    return text, DONE, True, program
+
+
+def tail_expense_run(w, rng, me):
+    steps = [("submitted", "expense-approve", "Approve every submitted {cat}expense{where}."),
+             ("submitted", "expense-reject", "The budget is frozen: reject every submitted {cat}expense{where}."),
+             ("approved", "expense-reimburse",
+              "Pay run: record every approved {cat}expense{where} as reimbursed.")]
+    def size(o):
+        return len([1 for r in w.table("expense").values() if r["status"] == o[0]
+                    and (o[3] is None or r["category"] == o[3])])
+    st, tool, text, cat = _heavy(rng, [o for o in ((a, b, t, ct) for a, b, t in steps for ct in
+                                                   (None, "travel", "meals", "equipment", "software", "training"))
+                                       if size(o) >= 6], size)
+
+    def program(c):
+        where = {"category": cat} if cat else {}
+        for ex in list(c.pages("billing", "expenses-list", status=st, **where)):
+            c("billing", tool, id=ex["id"])
+        return True
+    return (text.format(cat=f"{cat} " if cat else "", where="" if cat else ", in every category"),
+            DONE, True, program)
+
+
+def tail_cold_leads(w, rng, me):
+    def program(c):
+        for d in list(c.pages("crm", "listOpportunities", stage="lead")):
+            c("crm", "loseOpportunity", opportunityId=d["id"])
+        return True
+    return ("We are closing the books on cold leads. Mark every deal that is still at the lead stage lost, for "
+            "every customer.", DONE, True, program)
+
+
+def tail_leave_run(w, rng, me):
+    tool, text = rng.pick([("time-off-approve", "Approve every pending time-off request in the company."),
+                           ("time-off-deny", "There is a leave freeze for the launch: deny every pending time-off "
+                                             "request in the company.")])
+
+    def program(c):
+        for lv in list(c.pages("people", "time-off-list", status="requested")):
+            c("people", tool, id=lv["id"])
+        return True
+    return text, DONE, True, program
+
+
+def tail_close_prs(w, rng, me):
+    def size(r):
+        return len([1 for x in w.table("pull_request").values() if x["status"] == "open"
+                    and (r is None or x["repo"] == r)])
+    repo = _heavy(rng, [None] + [r for r in sorted(w.table("repo")) if size(r) >= 5], size)
+    name = _name(w, "repo", repo) if repo else None
+
+    def program(c):
+        where = {"repository": c.one("code", "search_repositories", "name", name)["id"]} if name else {}
+        for pr in list(c.pages("code", "list_pull_requests", state="open", **where)):
+            c("code", "close_pull_request", pull_request_id=pr["id"])
+        return True
+    if name:
+        return (f"{name} is being retired. Close every open pull request on that repository without merging it.",
+                DONE, True, program)
+    return ("We are freezing the codebase for the migration. Close every open pull request in every repository, "
+            "without merging any.", DONE, True, program)
+
+
+def tail_overloaded(w, rng, me):
+    load = Counter(r["assignee"] for r in w.table("ticket").values() if r["status"] == "open" and r["assignee"])
+    k = rng.pick([k for k in range(1, 8) if 1 <= len([p for p, n in load.items() if n > k]) <= 12])
+    truth = sorted(_name(w, "person", p) for p, n in load.items() if n > k)
+
+    def program(c):
+        n = Counter(t["assignee_id"] for t in c.pages("tracker", "list_tickets", status="open") if t["assignee_id"])
+        names = {u["id"]: u["name"] for u in c.pages("tracker", "list_users")}
+        return sorted(names[u] for u, x in n.items() if x > k)
+    return (f"Who is overloaded? Give me the full name of everyone with more than {k} open tickets assigned to "
+            f"them, counting status open only, across every project.", TITLES, truth, program)
+
+
+TAIL = {"lookup": [], "aggregate": [tail_overloaded], "join": [], "write": [],
+        "fanout": [tail_cancel_project, tail_reprioritize, tail_alert_sweep, tail_invoice_writeoff,
+                   tail_expense_run, tail_cold_leads, tail_leave_run, tail_close_prs],
+        "impossible": []}
+
 # Task sets: generators, tasks per family, and the label their draws come from.
 SETS = {"smoke": (SMOKE, [5] * 6, ()), "sweep": (SWEEP, [34, 34, 33, 33, 33, 33], ("sweep",)),
-        "streams": (SWEEP, None, ("streams",))}
+        "streams": (SWEEP, None, ("streams",)), "tail": (TAIL, [0, 2, 0, 0, 38, 0], ("tail",))}
 
 STREAMS, RECURRING, OCCURRENCES, ONE_OFFS, IMPOSSIBLE, DRIFT_AFTER = 20, 6, 5, 15, 5, 30
 STREAM_LEN = RECURRING * OCCURRENCES + ONE_OFFS + IMPOSSIBLE
@@ -1124,7 +1286,8 @@ def build(seed: str | None = None, packages: dict | None = None, task_set: str =
             prompts.add(prompt)
             p = world.get("person", me)
             intro = f"I'm {p['name']}, {_article(p['title'])} on the {world.get('team', p['team'])['name']} team."
-            t = Task(f"{family}-{n + 1:02d}", family, p["name"], f"{intro} {prompt}", schema)
+            t = Task(f"{'tail-' if task_set == 'tail' else ''}{family}-{n + 1:02d}", family, p["name"],
+                     f"{intro} {prompt}", schema)
             if program is None:
                 t.unable = True
             else:

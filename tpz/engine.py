@@ -27,7 +27,7 @@ OPS = ("list", "get", "search", "count", "create", "update", "delete")
 READ_OPS = ("list", "get", "search", "count")
 SPEC_KEYS = {"format", "name", "title", "description", "tier", "style", "mess", "resources"}
 RESOURCE_KEYS = {"kind", "names", "noun", "plural", "fields", "ops", "filters", "search", "required", "writable", "defaults",
-                 "actions", "describe", "verbs", "mirror", "view", "share", "notes", "lists"}
+                 "actions", "describe", "verbs", "mirror", "view", "share", "notes", "lists", "flags", "dry_run", "explain"}
 
 # Planted defects and the share of tools each reaches at mess 3; the dial
 # scales them linearly. The description and schema shares are the rates
@@ -48,6 +48,31 @@ BLOAT = [("include_archived", "boolean"), ("locale", "string"), ("fields", "stri
          ("partition", "string"), ("consistency", "string"), ("hint", "string"), ("strict_mode", "boolean"),
          ("correlation_id", "string"), ("experimental", "boolean"), ("source_app", "string"), ("shard", "integer"),
          ("include_counts", "boolean")]
+
+# Flags a tool may take that change how a call is handled and never what it
+# does. Each is accepted, documented and without effect on the result.
+FLAGS = {
+    "reason": ("string", "A short note recorded in the audit log beside this call, for whoever reviews it later."),
+    "request_id": ("string", "An id of your choosing, echoed in the server logs so the call can be traced."),
+    "timeout_seconds": ("integer", "Give up after this many seconds and return an error. Defaults to 30."),
+    "no_cache": ("boolean", "Bypass the read cache and ask the primary store, at some cost in latency."),
+    "trace": ("boolean", "Record a full trace of this call for debugging; it does not change the result."),
+    "profile": ("string", "The named credentials profile to call with, when you have more than one."),
+    "retries": ("integer", "How many times to retry after a transient failure before giving up. Defaults to 2."),
+    "quiet": ("boolean", "Leave warnings about this call out of the server logs."),
+    "change_ticket": ("string", "The change ticket this call belongs to, recorded for audit and never checked."),
+    "priority_class": ("string", "Scheduling class for the call: interactive (the default) or batch."),
+    "caller": ("string", "The calling tool's name, used only for usage reports."),
+    "cost_center": ("string", "The cost center charged for this call's compute. Defaults to the caller's own."),
+    "deadline_ms": ("integer", "A hard deadline for the call, in milliseconds from when it is received."),
+    "debug": ("boolean", "Keep extra detail about this call in the server logs for a day."),
+    "cluster": ("string", "Send the call to this cluster instead of the default one. Results are the same."),
+    "wait": ("boolean", "Wait for replicas to catch up before answering, so a later read sees this call."),
+    "oncall_override": ("string", "The on-call engineer who approved a call made outside working hours."),
+    "experiment": ("string", "An experiment name to tag this call with in usage data."),
+    "max_staleness_seconds": ("integer", "The oldest replica, in seconds behind the primary, that may answer."),
+    "span_parent": ("string", "The tracing span this call should be recorded under, if you are tracing."),
+}
 
 STYLES = {"naming": ("snake", "camel", "kebab"), "ids": ("prefixed", "numeric", "opaque"),
           "dates": ("iso", "unix", "us"), "paging": ("cursor", "page", "offset"),
@@ -75,6 +100,8 @@ class Tool:
     page_cap: int | None = None
     ignored: frozenset = frozenset()
     resource: str = ""
+    flags: frozenset = frozenset()
+    dry: str = ""
 
     def definition(self) -> dict:
         return {"name": self.name, "description": self.description, "inputSchema": self.input_schema}
@@ -102,6 +129,9 @@ class Resource:
     share: float = 0.4
     notes: dict = field(default_factory=dict)
     lists: list = field(default_factory=list)
+    flags: dict = field(default_factory=dict)
+    dry_run: bool = False
+    explain: bool = False
 
 
 VIEW_SHARE = 0.4
@@ -188,7 +218,7 @@ class Package:
                     if pname not in props:
                         props[pname] = {"type": typ}
                         names.append(pname)
-                t.ignored = frozenset(names)
+                t.ignored = t.ignored | frozenset(names)
             if t.op in ("list", "search") and u_page < sh["undocumented_paging"]:
                 t.page_cap = rng.between(max(2, self.page_size // 4), self.page_size - 1)
             if u_ver < sh["versions"] and not t.mirror:
@@ -254,7 +284,8 @@ class Package:
                         r.get("filters", []), r.get("search", []), r.get("required", []),
                         r.get("writable", list(fields)), r.get("defaults", {}), r.get("actions", []),
                         r.get("describe", {}), r.get("verbs", {}), mirror, r.get("names", {}), r.get("view", ""),
-                        r.get("share", VIEW_SHARE), r.get("notes", {}), r.get("lists", []))
+                        r.get("share", VIEW_SHARE), r.get("notes", {}), r.get("lists", []), r.get("flags", {}),
+                        r.get("dry_run", False), r.get("explain", False))
 
     def name_for(self, verb: str, noun: str) -> str:
         words = verb.split("_") + noun.split("_")
@@ -298,7 +329,11 @@ class Package:
             text += f" A partial view: {res.view} records only."
         text += " " + res.notes[op] if res.notes.get(op) else ""
         name = res.names.get(op) or self.name_for(res.verbs.get(op, op), noun)
-        return Tool(name, text, _object(props, required), op, res.kind, mirror=res.mirror, resource=res.name)
+        if res.explain:
+            for f in res.writable if op in ("create", "update") else []:
+                props[res.fields[f]].setdefault("description", f"The {res.noun}'s {res.fields[f]}.".replace("_", " "))
+        return self._decorate(res, op, Tool(name, text, _object(props, required), op, res.kind, mirror=res.mirror,
+                                            resource=res.name), op in ("create", "update", "delete"))
 
     def _action_tool(self, res: Resource, act: dict) -> Tool:
         props = {self.id_param(res): self._id_schema(res.kind, f"The {res.noun}'s id.")}
@@ -311,7 +346,8 @@ class Package:
             text += f" A partial view: {res.view} records only."
         text += " " + res.notes[act["name"]] if res.notes.get(act["name"]) else ""
         name = res.names.get(act["name"]) or self.name_for(act["name"], res.noun)
-        return Tool(name, text, _object(props, required), "action", res.kind, act, resource=res.name)
+        return self._decorate(res, act["name"], Tool(name, text, _object(props, required), "action", res.kind, act,
+                                                     resource=res.name), True)
 
     def _list_tool(self, res: Resource, lst: dict) -> Tool:
         """A list with some fields already fixed: `tickets-show-closed`."""
@@ -325,8 +361,28 @@ class Package:
         if res.view:
             text += f" A partial view: {res.view} records only."
         text += " " + res.notes[lst["name"]] if res.notes.get(lst["name"]) else ""
-        return Tool(self.name_for(lst["name"], res.plural), text, _object(props, []), "list", res.kind,
-                    lst, mirror=res.mirror, resource=res.name)
+        return self._decorate(res, lst["name"], Tool(self.name_for(lst["name"], res.plural), text,
+                                                     _object(props, []), "list", res.kind, lst, mirror=res.mirror,
+                                                     resource=res.name), False)
+
+    def _decorate(self, res: Resource, key: str, tool: Tool, write: bool) -> Tool:
+        """Adds what a resource says its tools carry: a dry-run switch on writes and handling flags."""
+        props = tool.input_schema["properties"]
+        if write and res.dry_run:
+            tool.dry = self.param("dry", "run")
+            props[tool.dry] = {"type": "boolean",
+                               "description": "Report what the call would do without changing anything."}
+        names = []
+        for flag in res.flags.get(key, []):
+            if flag not in FLAGS:
+                raise ValueError(f"{self.name}: {res.name} has unknown flag {flag!r}")
+            name = self.param(*flag.split("_"))
+            if name not in props:
+                props[name] = {"type": FLAGS[flag][0], "description": FLAGS[flag][1]}
+                names.append(name)
+        tool.flags = frozenset(names)
+        tool.ignored = tool.ignored | tool.flags
+        return tool
 
     def _describe(self, res: Resource, op: str) -> str:
         paging = {"cursor": f"Returns up to {self.page_size} at a time; pass next_cursor back as cursor for more.",
@@ -488,6 +544,9 @@ class Package:
         if tool.v1 == "retired":
             raise ToolError("deprecated", f"{name} was retired; use {tool.v2}")
         kept = {k: v for k, v in args.items() if k not in tool.ignored}
+        if tool.dry and kept.pop(tool.dry, False):
+            out = self._call(world.copy(), tool, kept)  # on a copy, so nothing is changed
+            return out | {tool.dry: True} if isinstance(out, dict) else out
         out = self._call(world.stale if tool.mirror else world, tool, kept)
         if tool.mirror:
             out = self._stamp(out)
@@ -548,7 +607,8 @@ class Package:
         raw = args[self.id_param(res)]
         n = self.decode_id(world, res.kind, raw)
         record = world.get(res.kind, n)
-        if record is None or (res.view and not _in_view(res.view, res.kind, n, res.share)):
+        if record is None or (res.view and (res.kind, n) not in world.fresh
+                              and not _in_view(res.view, res.kind, n, res.share)):
             raise ToolError("not_found", f"no {res.noun} {raw!r}")
         return n, record
 
@@ -557,7 +617,7 @@ class Package:
 
     def _match(self, world, res, match) -> list:
         return [(n, r) for n, r in sorted(world.table(res.kind).items())
-                if (not res.view or _in_view(res.view, res.kind, n, res.share)) and all(r.get(f) == v or (isinstance(r.get(f), list) and v in r[f]) for f, v in match.items())]
+                if (not res.view or (res.kind, n) in world.fresh or _in_view(res.view, res.kind, n, res.share)) and all(r.get(f) == v or (isinstance(r.get(f), list) and v in r[f]) for f, v in match.items())]
 
     def _list(self, world, res, args, search: bool, cap: int | None, fixed: dict | None = None) -> dict:
         out = self._rows(world, res, args, search, cap, fixed)
