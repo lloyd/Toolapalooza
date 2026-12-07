@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__
 from .engine import Package, ToolError, result_text
+from .rng import Rng
 from .world import World
 
 CALL_CAP = 200
@@ -141,6 +142,12 @@ class Everything:
         self.packages = packages
 
 
+def _place(p: Package) -> int:
+    """Where a namespace falls in the one endpoint's listing: drawn from the seed, so
+    no namespace leads by its name and a harness that reads only so far gains nothing."""
+    return Rng("listing", p.seed, p.name).next()
+
+
 def _definitions(pkg) -> list:
     """Tool definitions, built once per package object: a drifted package is
     a new object, so it gets its own."""
@@ -148,8 +155,7 @@ def _definitions(pkg) -> list:
         key = ("all", id(pkg.packages))
         if key not in _DEFS or _DEFS[key][0] is not pkg.packages:
             _DEFS[key] = (pkg.packages, [d | {"name": f"{p.name}.{d['name']}"}
-                                         for p in sorted(pkg.packages.values(), key=lambda p: p.name)
-                                         for d in _definitions(p)])  # by name, so no package leads by rank
+                                         for p in sorted(pkg.packages.values(), key=_place) for d in _definitions(p)])
         return _DEFS[key][1]
     key = id(pkg)
     if key not in _DEFS or _DEFS[key][0] is not pkg:
