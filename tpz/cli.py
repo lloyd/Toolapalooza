@@ -157,6 +157,13 @@ def cmd_seed(a):
           f"campaign, and publish only the key, which every row and report carries.")
 
 
+def cmd_shape(a):
+    from .shape import shape
+    packages = engine.load(T.release_seed(), a.mess, a.tier)
+    tasks = T.build(T.release_seed(), packages, a.set)
+    print(shape(packages, tasks, a.profile, f" at tier {a.tier}, mess {a.mess},"))
+
+
 def cmd_probe(a):
     from .probe import probe
     print(probe(T.release_seed(), tier=a.tier, task_set=a.set))
@@ -298,6 +305,12 @@ def main(argv=None):
     bench_args(s, sets=False)
     s.set_defaults(fn=cmd_realism)
 
+    s = sub.add_parser("shape", help="a tier and a task set beside a measured profile of a real tool surface")
+    s.add_argument("--tier", default="X", choices=engine.TIERS)
+    s.add_argument("--mess", type=int, default=3, choices=(0, 1, 2, 3))
+    s.add_argument("--set", default="sweep", choices=("smoke", "streams", "sweep"))
+    s.add_argument("--profile", default="enterprise")
+    s.set_defaults(fn=cmd_shape)
     s = sub.add_parser("probe", help="without a model: how well BM25 finds each task's tools, by mess level")
     bench_args(s)
     s.set_defaults(fn=cmd_probe)

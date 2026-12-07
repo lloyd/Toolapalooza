@@ -252,13 +252,63 @@ class Scale(unittest.TestCase):
 
     def test_sizes_and_the_long_tail(self):
         sizes = {t: (len(p), sum(len(x.tools) for x in p.values())) for t, p in self.tiers.items()}
-        self.assertEqual([n for n, _ in sizes.values()], [6, 20, 60])
+        self.assertEqual([n for n, _ in sizes.values()], [6, 20, 60, 2309])
         self.assertTrue(2700 <= sizes["M"][1] <= 3300 and 27000 <= sizes["L"][1] <= 33000, sizes)
         big = sorted((len(p.tools) for p in self.tiers["L"].values()), reverse=True)
         self.assertTrue(all(b > 3000 for b in big[:3]) and all(b < 1000 for b in big[15:]), big[:16])
 
+    def test_tier_x_has_the_profiles_shape(self):
+        from tpz import shape, synth
+        want, got = synth.profile()["surface"], shape.surface(self.tiers["X"])
+        for k in ("namespaces", "object_types", "tools"):
+            self.assertLess(abs(got[k] / want[k] - 1), 0.1, k)
+        for k in ("objects_per_namespace", "tools_per_object"):
+            self.assertLessEqual(abs(shape.at(got["distributions"][k], 0.5) - want["distributions"][k][2]), 1, k)
+            self.assertLess(abs(shape.at(got["distributions"][k], 0.9) / want["distributions"][k][4] - 1), 0.25, k)
+        self.assertLess(abs(got["operations"]["read"] - want["operations"]["read"]), 0.05)
+        self.assertIn("| Tools | 55,055 |", shape.shape(self.tiers["X"], SWEEP))
+        self.assertAlmostEqual(synth.through([0, 1, 2, 4, 8, 16, 32, 64], 0.5), 2)
+        big = tasks.build("dev", self.tiers["X"], "sweep")
+        self.assertEqual([(t.prompt, t.answer, t.min_calls) for t in big],
+                         [(t.prompt, t.answer, t.min_calls) for t in SWEEP])
+        names = set(self.tiers["X"])
+        for t in big:
+            self.assertFalse(set(re.findall(r"[\w-]+", re.sub(r'"[^"]*"', "", t.prompt))) & names, t.id)
+
+    def test_tier_x_tools_work_and_a_scoped_namespace_holds_a_slice(self):
+        w, seen = WORLD.copy(), set()
+        for p in list(self.tiers["X"].values())[6::40]:
+            for t in p.tools.values():
+                res = p.resources[t.resource]
+                if t.op == "list" and not t.v1 and not t.mirror:
+                    out = p.call(w, t.name, {})
+                    self.assertEqual(out.get("view", ""), res.view, t.name)
+                    if t.action.get("where") and not res.view and "fixed" not in seen:
+                        seen.add("fixed")
+                        (f, v), = t.action["where"].items()
+                        rows = next(x for x in out.values() if isinstance(x, list))
+                        self.assertTrue(all(r[res.fields[f]] == v for r in rows), t.name)
+                    if res.view and t.name == p.name_for(res.verbs.get("list", "list"), res.plural):
+                        seen.add("scoped")
+                        total = len(next(x for x in out.values() if isinstance(x, list)))
+                        self.assertLessEqual(total, len(w.table(res.kind)))
+        self.assertEqual(seen, {"fixed", "scoped"})
+
+    def test_one_endpoint_serves_every_namespace(self):
+        backend = Backend(WORLD, PACKAGES)
+        with Server(backend) as server:
+            backend.open("t1")
+            cat = http_json(server.catalog_url("t1"))
+            self.assertEqual(cat["all"]["tools"], sum(len(p.tools) for p in PACKAGES.values()))
+            m = Mcp(cat["all"]["mcp"])
+            names = [t["name"] for t in m.tools()]
+            self.assertEqual(len(names), cat["all"]["tools"])
+            self.assertIn("tracker.search_tickets", names)
+            self.assertFalse(m.call("tracker.search_tickets", {"query": "a"})[1])
+            self.assertTrue(m.call("nowhere.search_tickets", {"query": "a"})[1])
+
     def test_tiers_nest(self):
-        for small, large in (("S", "M"), ("M", "L")):
+        for small, large in (("S", "M"), ("M", "L"), ("S", "X")):
             for name, p in self.tiers[small].items():
                 q = self.tiers[large][name]
                 self.assertEqual([t.definition() for t in p.tools.values()],
