@@ -1,0 +1,77 @@
+format = 1
+tier = "S"
+name = "billing"
+title = "Billing"
+description = "Customer invoices, the billing codes they are charged to, and account managers."
+
+[style]
+naming = "kebab"
+ids = "opaque"
+dates = "us"
+paging = "offset"
+page_size = 10
+errors = "text"
+money = "decimal"
+prefixes = { project = "code", person = "staff" }
+
+[resources.invoice]
+fields = { customer = "customer_name", project = "billing_code", owner = "account_manager", amount = "amount_due", status = "status", issued = "issue_date", due = "due_date" }
+ops = ["list", "get", "search", "count", "create", "update", "delete"]
+filters = ["customer", "project", "status", "owner"]
+search = ["customer"]
+required = ["customer", "project", "amount"]
+writable = ["customer", "project", "owner", "amount", "due"]
+defaults = { status = "draft", issued = "now" }
+actions = [
+  { name = "send", set = { status = "sent" }, description = "Send a draft invoice to the customer." },
+  { name = "mark_paid", set = { status = "paid" }, description = "Record that an invoice has been paid in full." },
+  { name = "void", set = { status = "void" }, description = "Void an invoice so it is no longer owed." },
+]
+
+[resources.project]
+noun = "billing_code"
+fields = { name = "name", status = "status" }
+ops = ["list", "get", "count"]
+filters = ["status"]
+describe = { list = "List billing codes. Each code is named after the project it bills. Use offset and limit (at most 10) to page through results." }
+
+[resources.person]
+noun = "staff"
+plural = "staff"
+fields = { name = "name", email = "email" }
+ops = ["list", "get", "search", "count"]
+search = ["name", "email"]
+
+[resources.expense]
+fields = { person = "submitted_by", amount = "amount", category = "category", status = "status", submitted = "submitted_on", project = "billing_code" }
+ops = ["list", "get", "search", "count", "create", "update", "delete"]
+filters = ["person", "category", "status", "project"]
+search = ["category"]
+required = ["person", "amount", "category"]
+writable = ["person", "amount", "category", "project"]
+defaults = { status = "submitted", submitted = "now" }
+actions = [
+  { name = "approve", set = { status = "approved" }, description = "Approve a submitted expense." },
+  { name = "reject", set = { status = "rejected" }, description = "Reject a submitted expense." },
+  { name = "reimburse", set = { status = "reimbursed" }, description = "Record that an approved expense was paid back." },
+]
+
+[resources.vendor]
+fields = { name = "name", category = "category", email = "billing_email" }
+ops = ["list", "get", "search", "count", "create", "update", "delete"]
+search = ["name", "category"]
+required = ["name", "email"]
+
+[resources.asset]
+noun = "fixed_asset"
+fields = { tag = "asset_tag", kind = "kind", holder = "assigned_to", purchased = "purchase_date" }
+ops = ["list", "get", "count"]
+filters = ["kind", "holder"]
+
+[resources.deal]
+mirror = true
+noun = "pipeline_deal"
+fields = { name = "deal_name", customer = "customer", stage = "stage", value = "expected_amount", close = "expected_close" }
+filters = ["stage"]
+search = ["name"]
+describe = { list = "Deals from the sales pipeline, copied nightly for forecasting. Use offset and limit (at most 10) to page through results." }

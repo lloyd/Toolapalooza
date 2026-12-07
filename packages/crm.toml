@@ -1,0 +1,80 @@
+format = 1
+tier = "S"
+name = "crm"
+title = "CRM"
+description = "Customer accounts, the sales pipeline, customer meetings and partners."
+
+[style]
+naming = "camel"
+ids = "opaque"
+dates = "iso"
+paging = "offset"
+page_size = 15
+errors = "flag"
+money = "cents"
+prefixes = { customer = "acct", deal = "opp", person = "rep", event = "mtg", invoice = "bill", vendor = "ptnr", team = "grp" }
+
+[resources.customer]
+noun = "account"
+fields = { name = "name", industry = "industry", plan = "plan", owner = "ownerId", since = "customerSince" }
+ops = ["list", "get", "search", "count", "create", "update", "delete"]
+filters = ["plan", "owner", "industry"]
+search = ["name", "industry"]
+required = ["name", "owner"]
+defaults = { plan = "free", since = "now" }
+actions = [
+  { name = "reassign", params = ["owner"], description = "Give an account to another account owner." },
+  { name = "change_plan", params = ["plan"], description = "Move an account to another plan." },
+]
+
+[resources.deal]
+noun = "opportunity"
+plural = "opportunities"
+fields = { name = "name", customer = "accountId", owner = "ownerId", stage = "stage", value = "amountCents", close = "closeDate" }
+ops = ["list", "get", "search", "count", "create", "update", "delete"]
+filters = ["customer", "owner", "stage"]
+search = ["name"]
+required = ["name", "customer", "owner", "value"]
+defaults = { stage = "lead" }
+actions = [
+  { name = "win", set = { stage = "won" }, description = "Mark an opportunity won." },
+  { name = "lose", set = { stage = "lost" }, description = "Mark an opportunity lost." },
+  { name = "advance", params = ["stage"], description = "Move an opportunity to another stage of the pipeline." },
+]
+
+[resources.person]
+noun = "rep"
+fields = { name = "name", email = "email", team = "teamId" }
+ops = ["list", "get", "search", "count"]
+filters = ["team"]
+search = ["name", "email"]
+
+[resources.team]
+noun = "group"
+fields = { name = "name", lead = "leadId" }
+ops = ["list", "get", "count"]
+
+[resources.event]
+noun = "meeting"
+fields = { title = "subject", organizer = "organizerId", attendees = "participantIds", start = "startTime", minutes = "lengthMinutes" }
+ops = ["list", "get", "search", "count", "create"]
+verbs = { create = "schedule" }
+filters = ["organizer"]
+search = ["title"]
+required = ["title", "organizer", "start"]
+defaults = { minutes = 30, room = "Video call", attendees = [] }
+
+[resources.vendor]
+noun = "partner"
+fields = { name = "name", category = "category", email = "contactEmail" }
+ops = ["list", "get", "search", "count", "create", "update", "delete"]
+search = ["name"]
+required = ["name", "email"]
+
+[resources.invoice]
+mirror = true
+noun = "account_invoice"
+fields = { customer = "accountName", amount = "amountCents", status = "status", issued = "issuedOn", due = "dueOn" }
+filters = ["customer", "status"]
+search = ["customer"]
+describe = { list = "Invoices shown on account pages, copied from billing. Use offset and limit (at most 15) to page through results." }
