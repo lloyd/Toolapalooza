@@ -835,6 +835,25 @@ print(json.dumps({{"type": "result", "structured_output": {{"reply": {{"answer":
             self.assertEqual((row["answer_ok"], row["tokens_input"], row["tokens_cache_read"]), (True, 5, 11))
             self.assertTrue((Path(d) / "traces" / "join-03.jsonl").exists())
 
+    def test_the_pi_adapter_hands_over_servers_and_takes_the_answer(self):
+        one = tasks.select(TASKS, ["lookup-01"])
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d) / "pi"
+            fake.write_text(f"""#!{sys.executable}
+import json, os, sys
+servers = json.loads(os.environ["TPZ_MCP"])
+ok = len(servers) == 6 and sys.argv[sys.argv.index("-e") + 1].endswith("pi_mcp.ts") and "at most" in sys.stdin.read()
+say = lambda text: print(json.dumps({{"type": "message_end", "message": {{"role": "assistant",
+    "content": [{{"type": "text", "text": text}}], "usage": {{"input": 5, "output": 7, "cacheRead": 11}}}}}}))
+say("Looking.")
+say("Found it.\\n" + json.dumps({{"answer": {one[0].answer!r} if ok else None}}))
+""")
+            fake.chmod(0o755)
+            h = harness.make(f"cmd:python3 {ROOT / 'adapters' / 'pi.py'} --pi {fake}", None)
+            out = run(h, one, "pi-run", out_dir=Path(d), seed="dev", quiet=True)
+            row = load(str(out))[1][0]
+            self.assertEqual((row["answer_ok"], row["tokens_input"], row["tokens_cache_read"]), (True, 10, 22))
+
 
 if __name__ == "__main__":
     unittest.main()
