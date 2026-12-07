@@ -11,6 +11,8 @@ call budget and the shape of the answer, and no more.
   --model NAME     the model Claude Code runs (its default otherwise)
   --tools LIST     built-in tools to leave on (default: ToolSearch)
   --traces DIR     keep each task's event stream there, as <task>.jsonl
+  --one-server     plug in the whole catalog as one MCP server, each tool named
+                   namespace.tool, where one server per package is too many
   --timeout N      seconds per task (default 560)
   -- ...           anything after is passed to `claude` as is"""
 import argparse
@@ -87,6 +89,7 @@ def main():
     p.add_argument("--model")
     p.add_argument("--tools", default="ToolSearch")
     p.add_argument("--traces")
+    p.add_argument("--one-server", action="store_true")
     p.add_argument("--timeout", type=int, default=560)
     p.add_argument("extra", nargs="*")
     a = p.parse_args()
@@ -99,7 +102,8 @@ def main():
             continue
         n += 1
         with urllib.request.urlopen(msg["catalog"]) as r:
-            packages = json.load(r)["packages"]
+            catalog = json.load(r)
+        packages = [{"name": "all", "mcp": catalog["all"]["mcp"]}] if a.one_server else catalog["packages"]
         with tempfile.TemporaryDirectory() as d:
             cfg = Path(d) / "mcp.json"
             for p in packages:  # Claude Code drops a server with a name it keeps for itself, and says nothing
@@ -125,7 +129,10 @@ def main():
         turn = result(stdout)
         lost = missing(stdout, [p["name"] for p in packages])
         if lost:
-            print(json.dumps({"error": f"claude did not connect to: {', '.join(lost)}"}), flush=True)
+            more = f" and {len(lost) - 5} more" if len(lost) > 5 else ""
+            said = str((turn or {}).get("result") or "")[:120]
+            print(json.dumps({"error": f"claude did not connect to {', '.join(lost[:5])}{more}"
+                                       + (f"; it said: {said}" if said else "")}), flush=True)
             continue
         if turn is None:
             print(json.dumps({"error": note}), flush=True)

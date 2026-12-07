@@ -76,6 +76,7 @@ class Backend:
         return {"packages": [{"name": p.name, "title": p.title, "description": p.description, "tools": len(p.tools),
                               "mcp": f"{root}/mcp/{p.name}", "openapi": f"{root}/openapi/{p.name}.json",
                               "http": f"{root}/http/{p.name}"} for p in s.packages.values()],
+                "all": {"mcp": f"{root}/mcp/{ALL}", "tools": sum(len(p.tools) for p in s.packages.values())},
                 "budget": s.budget, "calls": len(s.calls)}
 
     def openapi(self, base_url: str, token: str, pkg: Package) -> dict:
@@ -94,6 +95,8 @@ class Backend:
         method, mid, params = msg["method"], msg.get("id"), msg.get("params") or {}
         if mid is None:
             return None
+        if pkg is None:
+            pkg = Everything(s.packages)
         if method == "initialize":
             return _rpc(mid, {"protocolVersion": params.get("protocolVersion", PROTOCOL),
                               "capabilities": {"tools": {"listChanged": False}},
@@ -113,17 +116,41 @@ class Backend:
                 page["nextCursor"] = str(start + TOOLS_PAGE)
             return _rpc(mid, page)
         if method == "tools/call":
-            ok, out = self.call(s, pkg, params.get("name", ""), params.get("arguments") or {}, "mcp")
+            name = params.get("name", "")
+            if isinstance(pkg, Everything):
+                space, _, name = name.partition(".")
+                if space not in s.packages:
+                    return _rpc(mid, {"content": [{"type": "text", "text": f"no namespace {space!r}"}],
+                                      "isError": True})
+                pkg = s.packages[space]
+            ok, out = self.call(s, pkg, name, params.get("arguments") or {}, "mcp")
             return _rpc(mid, {"content": [{"type": "text", "text": result_text(out)}], "isError": not ok})
         return _rpc_error(mid, -32601, f"no method {method}")
 
 
 _DEFS = {}
+ALL = "_all"
 
 
-def _definitions(pkg: Package) -> list:
+class Everything:
+    """Every package behind one MCP endpoint, each tool named `namespace.tool`,
+    for a harness that wants one server and not thousands."""
+    name, description = "all", "Every namespace's tools, each named namespace.tool."
+
+    def __init__(self, packages: dict):
+        self.packages = packages
+
+
+def _definitions(pkg) -> list:
     """Tool definitions, built once per package object: a drifted package is
     a new object, so it gets its own."""
+    if isinstance(pkg, Everything):
+        key = ("all", id(pkg.packages))
+        if key not in _DEFS or _DEFS[key][0] is not pkg.packages:
+            _DEFS[key] = (pkg.packages, [d | {"name": f"{p.name}.{d['name']}"}
+                                         for p in sorted(pkg.packages.values(), key=lambda p: p.name)
+                                         for d in _definitions(p)])  # by name, so no package leads by rank
+        return _DEFS[key][1]
     key = id(pkg)
     if key not in _DEFS or _DEFS[key][0] is not pkg:
         _DEFS[key] = (pkg, [t.definition() for t in pkg.tools.values()])
@@ -167,6 +194,8 @@ def make_handler(backend: Backend, base_url: str):
                 self._send(404, {"error": f"unknown task token {token!r}"})
                 return False
             pkg = s.packages.get(pkg_name) if pkg_name else None
+            if area == "mcp" and pkg_name == ALL:
+                return token, area, s, None, tool
             if area != "catalog" and pkg is None:
                 self._send(404, {"error": f"no package {pkg_name!r}"})
                 return False

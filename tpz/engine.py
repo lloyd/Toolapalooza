@@ -20,12 +20,14 @@ PREFIXES = {"person": "USR", "team": "TEAM", "project": "PRJ", "ticket": "TCK", 
             "sprint": "SPR", "channel": "CH", "room": "ROOM", "webhook": "HOOK", "vendor": "VEN", "asset": "AST"}
 
 FORMAT = 1
-TIERS = ("S", "M", "L")
+TIERS = ("S", "M", "L", "X")
+# Which specs a tier loads. S, M and L nest; X is S plus the namespaces drawn from a measured profile.
+HOLDS = {"S": "S", "M": "SM", "L": "SML", "X": "SX"}
 OPS = ("list", "get", "search", "count", "create", "update", "delete")
 READ_OPS = ("list", "get", "search", "count")
 SPEC_KEYS = {"format", "name", "title", "description", "tier", "style", "mess", "resources"}
 RESOURCE_KEYS = {"kind", "names", "noun", "plural", "fields", "ops", "filters", "search", "required", "writable", "defaults",
-                 "actions", "describe", "verbs", "mirror", "view"}
+                 "actions", "describe", "verbs", "mirror", "view", "share", "notes", "lists"}
 
 # Planted defects and the share of tools each reaches at mess 3; the dial
 # scales them linearly. The description and schema shares are the rates
@@ -97,14 +99,17 @@ class Resource:
     mirror: bool
     names: dict
     view: str = ""
+    share: float = 0.4
+    notes: dict = field(default_factory=dict)
+    lists: list = field(default_factory=list)
 
 
 VIEW_SHARE = 0.4
 
 
 @lru_cache(maxsize=None)
-def _in_view(res_view: str, kind: str, n: int) -> bool:
-    return Rng("view", res_view, kind, n).chance(VIEW_SHARE)
+def _in_view(res_view: str, kind: str, n: int, share: float = VIEW_SHARE) -> bool:
+    return Rng("view", res_view, kind, n).chance(share)
 
 
 class Package:
@@ -149,6 +154,8 @@ class Package:
                 self._add(self._tool(res, op))
             for act in res.actions:
                 self._add(self._action_tool(res, act))
+            for lst in res.lists:
+                self._add(self._list_tool(res, lst))
         self.logical = {}
         if mess:
             self._plant()
@@ -170,7 +177,8 @@ class Package:
                                          .replace("-", " ").lower().split()).capitalize() + "."
             elif u_wrong < sh["wrong_description"]:
                 others = sorted(n for n in clean if self.tools[n].op != t.op and clean[n])
-                t.description = clean[rng.pick(others)]
+                if others:  # a namespace of one tool has no other description to wear
+                    t.description = clean[rng.pick(others)]
             if u_bloat < sh["bloated_schema"]:
                 extra = rng.sample(BLOAT, rng.between(30, len(BLOAT)))
                 props = t.input_schema["properties"]
@@ -245,7 +253,8 @@ class Package:
         return Resource(name, kind, noun, r.get("plural", noun + "s"), fields, ops,
                         r.get("filters", []), r.get("search", []), r.get("required", []),
                         r.get("writable", list(fields)), r.get("defaults", {}), r.get("actions", []),
-                        r.get("describe", {}), r.get("verbs", {}), mirror, r.get("names", {}), r.get("view", ""))
+                        r.get("describe", {}), r.get("verbs", {}), mirror, r.get("names", {}), r.get("view", ""),
+                        r.get("share", VIEW_SHARE), r.get("notes", {}), r.get("lists", []))
 
     def name_for(self, verb: str, noun: str) -> str:
         words = verb.split("_") + noun.split("_")
@@ -287,6 +296,7 @@ class Package:
         text = res.describe.get(op) or self._describe(res, op)
         if res.view:
             text += f" A partial view: {res.view} records only."
+        text += " " + res.notes[op] if res.notes.get(op) else ""
         name = res.names.get(op) or self.name_for(res.verbs.get(op, op), noun)
         return Tool(name, text, _object(props, required), op, res.kind, mirror=res.mirror, resource=res.name)
 
@@ -297,8 +307,26 @@ class Package:
             props[res.fields[f]] = self._field_schema(res.kind, f)
         required = [self.id_param(res)] + [res.fields[f] for f in params]
         text = act.get("description") or f"{act['name'].capitalize()} a {res.noun}."
+        if res.view:
+            text += f" A partial view: {res.view} records only."
+        text += " " + res.notes[act["name"]] if res.notes.get(act["name"]) else ""
         name = res.names.get(act["name"]) or self.name_for(act["name"], res.noun)
         return Tool(name, text, _object(props, required), "action", res.kind, act, resource=res.name)
+
+    def _list_tool(self, res: Resource, lst: dict) -> Tool:
+        """A list with some fields already fixed: `tickets-show-closed`."""
+        for f in lst["where"]:
+            if f not in res.fields:
+                raise ValueError(f"{self.name}: {res.name} lists by {f!r}, which it does not have")
+        props = {res.fields[f]: self._field_schema(res.kind, f, "Only " + res.plural + " with this value.")
+                 for f in res.filters if f not in lst["where"]} | self._paging_schema()
+        fixed = " and ".join(f"{res.fields[f]} is {v}" for f, v in lst["where"].items())
+        text = lst.get("description") or f"List {res.plural} whose {fixed}."
+        if res.view:
+            text += f" A partial view: {res.view} records only."
+        text += " " + res.notes[lst["name"]] if res.notes.get(lst["name"]) else ""
+        return Tool(self.name_for(lst["name"], res.plural), text, _object(props, []), "list", res.kind,
+                    lst, mirror=res.mirror, resource=res.name)
 
     def _describe(self, res: Resource, op: str) -> str:
         paging = {"cursor": f"Returns up to {self.page_size} at a time; pass next_cursor back as cursor for more.",
@@ -491,7 +519,7 @@ class Package:
                 raise ToolError("invalid_argument", f"missing required argument {r!r}")
         res = self.resources[tool.resource]
         if tool.op in ("list", "search"):
-            return self._list(world, res, args, tool.op == "search", tool.page_cap)
+            return self._list(world, res, args, tool.op == "search", tool.page_cap, tool.action.get("where"))
         if tool.op == "count":
             match = self._fields(world, res, args, res.filters)
             return {"count": len(self._match(world, res, match))} | ({"view": res.view} if res.view else {})
@@ -520,7 +548,7 @@ class Package:
         raw = args[self.id_param(res)]
         n = self.decode_id(world, res.kind, raw)
         record = world.get(res.kind, n)
-        if record is None or (res.view and not _in_view(res.view, res.kind, n)):
+        if record is None or (res.view and not _in_view(res.view, res.kind, n, res.share)):
             raise ToolError("not_found", f"no {res.noun} {raw!r}")
         return n, record
 
@@ -529,16 +557,16 @@ class Package:
 
     def _match(self, world, res, match) -> list:
         return [(n, r) for n, r in sorted(world.table(res.kind).items())
-                if (not res.view or _in_view(res.view, res.kind, n)) and all(r.get(f) == v or (isinstance(r.get(f), list) and v in r[f]) for f, v in match.items())]
+                if (not res.view or _in_view(res.view, res.kind, n, res.share)) and all(r.get(f) == v or (isinstance(r.get(f), list) and v in r[f]) for f, v in match.items())]
 
-    def _list(self, world, res, args, search: bool, cap: int | None) -> dict:
-        out = self._rows(world, res, args, search, cap)
+    def _list(self, world, res, args, search: bool, cap: int | None, fixed: dict | None = None) -> dict:
+        out = self._rows(world, res, args, search, cap, fixed)
         if res.view:
             out["view"] = res.view
         return out
 
-    def _rows(self, world, res, args, search: bool, cap: int | None) -> dict:
-        match = self._fields(world, res, args, res.filters)
+    def _rows(self, world, res, args, search: bool, cap: int | None, fixed: dict | None = None) -> dict:
+        match = self._fields(world, res, args, res.filters) | (fixed or {})
         rows = self._match(world, res, match)
         if search:
             q = args["query"]
@@ -646,14 +674,16 @@ def _object(props: dict, required: list) -> dict:
 def load(seed: str = "dev", mess: int = 0, tier: str = "S", directory: Path = PACKAGES_DIR) -> dict[str, Package]:
     """Every package in the tier (tiers nest: S is in M, M is in L), with
     the seed's mess at this level."""
-    from .synth import specs
+    from .synth import enterprise, specs
     if tier not in TIERS:
         raise ValueError(f"tier must be one of {', '.join(TIERS)}")
     found = [(tomllib.loads(p.read_text()), p.name) for p in sorted(directory.glob("*.toml"))]
     found += [(spec, f"synthesized {spec['name']}") for spec in specs()]
+    if tier == "X":
+        found += [(spec, f"profiled {spec['name']}") for spec in enterprise()]
     pkgs = {}
     for spec, source in found:
-        if spec.get("tier") in TIERS and TIERS.index(spec["tier"]) <= TIERS.index(tier):
+        if spec.get("tier") in HOLDS[tier]:
             pkg = Package(spec, seed, mess, source)
             if pkg.name in pkgs:
                 raise ValueError(f"{source}: a second package named {pkg.name}")
