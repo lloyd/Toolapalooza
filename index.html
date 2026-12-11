@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Toolapalooza</title><meta name="description" content="A benchmark of how well an agent harness copes with tens of thousands of tools, and its first results."><style>
+:root{--paper:#f3f0e8;--card:#fbfaf6;--ink:#1c211e;--soft:#5d655f;--line:#ddd8cb;--copper:#e8743b;--deep:#9b4524;
+--serif:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Helvetica,Arial,sans-serif}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:18px/1.6 var(--sans);-webkit-font-smoothing:antialiased}
+.wrap{max-width:760px;margin:0 auto;padding:0 28px}h1,h2{font-family:var(--serif);font-weight:600;line-height:1.15;text-wrap:balance;margin:0}
+a{color:var(--deep)}.kicker{font-size:13px;letter-spacing:.14em;text-transform:uppercase;color:var(--deep);font-weight:600}
+header{padding:72px 0 8px}h1{font-size:clamp(38px,6vw,60px);margin:12px 0 18px}.lede{font-size:21px;line-height:1.5;margin:0}
+h2{font-size:28px;margin:56px 0 12px}p{margin:0 0 16px}
+.tablewrap{overflow-x:auto;margin:20px 0}table{border-collapse:collapse;width:100%;font-size:16px;background:var(--card);border:1px solid var(--line);border-radius:12px}
+th,td{text-align:left;padding:11px 16px;border-bottom:1px solid var(--line)}th{font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:var(--soft);font-weight:600}
+tr:last-child td{border-bottom:0}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+.note{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--copper);border-radius:12px;padding:18px 22px;margin:20px 0;font-size:16px;color:var(--soft)}
+.note b{color:var(--ink)}ul{padding-left:22px;margin:0 0 16px}li{margin:0 0 8px}
+code{font:14px ui-monospace,Menlo,monospace;background:#ebe6d9;padding:2px 6px;border-radius:5px}
+pre{background:#171d1a;color:#e6e2d6;padding:16px 18px;border-radius:12px;overflow-x:auto;font:14px/1.5 ui-monospace,Menlo,monospace}
+footer{padding:48px 0 64px;font-size:14px;color:var(--soft)}
+</style></head>
+<body>
+<header class="wrap"><div class="kicker">A benchmark, and its first results</div>
+<h1>Toolapalooza</h1>
+<p class="lede">What happens to an agent when it has 31,232 tools to choose from instead of a few dozen? This benchmark builds a fictional company's tool catalog, messy on purpose, and asks a harness to get real tasks done in it.</p></header>
+<main class="wrap">
+<h2>What it measures</h2>
+<p>The catalog is 60 systems of the kind a company runs: a helpdesk, payroll, feature flags, three all-in-one suites. Most of the tools are planted lookalikes, so finding the right one is the hard part. Tiers nest, from a few hundred tools to tens of thousands, and the tasks are the same at every size. Any harness can be plugged in. It reports whether each task was done right and what it cost.</p>
+
+<h2>What we found</h2>
+<p>30 tasks at the 31,232-tool tier:</p>
+<div class="tablewrap"><table>
+<tr><th>Harness</th><th class="n">Tasks right</th><th class="n">Tokens per task</th></tr>
+<tr><td>Codex (its own model)</td><td class="n">100%</td><td class="n">99k</td></tr>
+<tr><td>Claude Code (Haiku 5.5)</td><td class="n">97%</td><td class="n">2.6M</td></tr>
+<tr><td>Opposable Thumbs (Haiku 5.5)</td><td class="n">95%</td><td class="n">48k</td></tr>
+</table></div>
+<p><b>The accuracy differences are within the noise of 30 tasks. The token difference is not.</b> Opposable Thumbs keeps tools out of the prompt and finds them by search, so its cost barely moved with the size of the catalog: 28k tokens a task at 286 tools, 48k at 31,232. Claude Code lists every tool name in its prompt. Pi could not run at this size.</p>
+<p>Codex got all 30 right. That is the result to beat.</p>
+
+<h2>What this does and does not show</h2>
+<div class="note"><b>Read this as an early signal, not a ranking.</b> We wrote both the benchmark and one of the harnesses on it, which is exactly the situation in which results should be doubted.</div>
+<ul>
+<li>Opposable Thumbs ran each task twice. The others ran once.</li>
+<li>Two changes to its tool search took it from 70% to 95%, and they were made the same day, against these same tasks. The 95% still has to be confirmed on tasks it has not seen.</li>
+<li>30 tasks is a small set. One task is three points.</li>
+<li>The harnesses did not all use the same model, so this compares whole systems, not tool handling alone.</li>
+<li>These were runs on the public seed. No official campaign has been run, and the raw runs are not published here yet.</li>
+</ul>
+
+<h2>Run it yourself</h2>
+<pre>python3 -m tpz run --harness "cmd:python3 my_adapter.py" --tier L
+python3 -m tpz score RUN</pre>
+<p>The catalog generator, the tasks, the adapters and the method are in the <a href="https://github.com/lloyd/Toolapalooza">repository</a>. Adapters for other harnesses, and results that contradict these, are welcome.</p>
+<p>The harness these numbers describe is <a href="https://lloyd.github.io/OpposableThumbs/">Opposable Thumbs</a>.</p>
+</main>
+<footer class="wrap">Lloyd Hilaiel, December 2026 · <a href="https://github.com/lloyd/Toolapalooza">Source</a></footer>
+</body></html>
