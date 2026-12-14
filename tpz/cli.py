@@ -223,7 +223,8 @@ def main(argv=None):
         s.add_argument("--tier", default="S", choices=engine.TIERS, help="catalog size tier (default S)")
         if sets:
             s.add_argument("--set", default="sweep", choices=sorted(T.SETS),
-                           help="task set: sweep (200 tasks, default), smoke (30) or streams (20 streams of 50)")
+                           help="task set: sweep (200 tasks, default), smoke (30), streams (1,000), "
+                                "tail (40), horizon (20), reasoning (1,290)")
 
     s = sub.add_parser("doctor", help="check this machine can run everything")
     provider_args(s)

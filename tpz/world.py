@@ -276,9 +276,11 @@ def _generate_more(d, rng, staff):
                           "environment": rng.pick(["staging", "production"]),
                           "status": rng.pick(["succeeded", "succeeded", "succeeded", "failed", "rolled_back"]),
                           "started": NOW - rng.between(1, 30 * 24 * 60) * 60, "deployer": rng.pick(people)}
+    # Repositories got their names in a drawn order, so a name finds its id here, never by its place in REPOS.
+    repo_id = {r["name"]: i for i, r in d["repo"].items()}
     alert_titles = rng.sample([f"{s} on {r}" for s in SIGNALS for r in REPOS], SIZES["alert"])
     for i, title in enumerate(alert_titles, 1):
-        d["alert"][i] = {"title": title, "repo": REPOS.index(title.split(" on ")[1]) + 1,
+        d["alert"][i] = {"title": title, "repo": repo_id[title.split(" on ")[1]],
                          "severity": rng.pick(["low", "low", "medium", "high", "critical"]),
                          "status": rng.pick(["open", "acknowledged", "resolved", "resolved"]),
                          "opened": NOW - rng.between(1, 20 * 24 * 60) * 60, "assignee": rng.pick(people)}
@@ -324,7 +326,7 @@ def _generate_more(d, rng, staff):
         d["room"][i] = {"name": name, "floor": rng.between(1, 4), "seats": rng.pick([4, 6, 8, 12, 20])}
     for i in range(1, SIZES["webhook"] + 1):
         repo = rng.between(1, SIZES["repo"])
-        d["webhook"][i] = {"url": f"https://hooks.example.com/{REPOS[repo - 1]}/{i}", "repo": repo,
+        d["webhook"][i] = {"url": f"https://hooks.example.com/{d['repo'][repo]['name']}/{i}", "repo": repo,
                            "event": rng.pick(["push", "deploy", "alert"]), "status": rng.pick(["enabled", "enabled", "disabled"])}
     for i, name in enumerate(VENDORS, 1):
         d["vendor"][i] = {"name": name, "category": name.split(" ")[1].lower(),

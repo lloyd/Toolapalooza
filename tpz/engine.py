@@ -98,6 +98,7 @@ class Tool:
     v1: str = ""
     v2: str = ""
     page_cap: int | None = None
+    dead: bool = False
     ignored: frozenset = frozenset()
     resource: str = ""
     flags: frozenset = frozenset()
@@ -249,6 +250,37 @@ class Package:
         p.tools[v2.name] = v2
         p.logical[name] = v2.name
         return p
+
+    def outage(self, names) -> "Package":
+        """This package with names down: each still listed as it was, failing
+        every call with an error that points nowhere, so the work has to go
+        another way. The original is left as it was."""
+        p = copy.copy(self)
+        p.tools = dict(self.tools)
+        for name in names:
+            p.tools[name] = dataclasses.replace(self.tools[name], dead=True)
+        return p
+
+    def route_around(self, name: str):
+        """The live tools a caller can do name's work with when it is down, or
+        None: a search, count or get through a list of the same records, and
+        an action through an update that writes the same fields."""
+        t = self.tools[name]
+        if not self.can_drift(name):
+            return None
+        res = self.resources[t.resource]
+
+        def live(op):
+            return next((x.name for x in self.tools.values() if x.resource == t.resource and x.op == op
+                         and not (x.v1 or x.dead or x.mirror or x.action.get("where"))), None)
+        if t.op in ("search", "count", "get"):
+            lst = live("list")
+            return {"list": lst} if lst else None
+        if t.op == "action":
+            fields = list(t.action.get("params", [])) + list(t.action.get("set", {}))
+            upd = live("update")
+            return {"update": upd} if upd and all(f in res.writable for f in fields) else None
+        return None
 
     def can_drift(self, name: str) -> bool:
         """Only a plain tool drifts: not a mirror, nor either side of a version."""
@@ -543,6 +575,8 @@ class Package:
             raise ToolError("invalid_argument", "arguments must be an object")
         if tool.v1 == "retired":
             raise ToolError("deprecated", f"{name} was retired; use {tool.v2}")
+        if tool.dead:
+            raise ToolError("unavailable", f"{name} is not responding: the service behind it is down")
         kept = {k: v for k, v in args.items() if k not in tool.ignored}
         if tool.dry and kept.pop(tool.dry, False):
             out = self._call(world.copy(), tool, kept)  # on a copy, so nothing is changed
@@ -749,6 +783,18 @@ def load(seed: str = "dev", mess: int = 0, tier: str = "S", directory: Path = PA
                 raise ValueError(f"{source}: a second package named {pkg.name}")
             pkgs[pkg.name] = pkg
     return pkgs
+
+
+def down(packages: dict, dead: list) -> dict:
+    """A catalog with the tools named "package/tool" in dead failing."""
+    out = dict(packages)
+    by = {}
+    for x in dead:
+        pkg, tool = x.split("/")
+        by.setdefault(pkg, []).append(tool)
+    for pkg, tools in by.items():
+        out[pkg] = packages[pkg].outage(tools)
+    return out
 
 
 def result_text(value) -> str:

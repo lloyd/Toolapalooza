@@ -46,6 +46,20 @@ def bootstrap(values: list[float], draws: int = DRAWS) -> tuple[float, float]:
     return lo, hi
 
 
+def _breakdown(rows, key, order=()):
+    groups = defaultdict(list)
+    for row in rows:
+        if row.get(key):
+            groups[row[key]].append(row)
+    result = {}
+    for label in dict.fromkeys([*order, *groups]):
+        if label in groups:
+            tasks = by_task(groups[label])
+            result[label] = {"tasks": len(tasks), "success": sum(tasks.values()) / len(tasks),
+                             "call_resistance_median": median(r["call_resistance"] for r in groups[label])}
+    return result
+
+
 def summary(rows: list[dict]) -> dict:
     scored = [r for r in rows if r["ended"] != "harness_error"]
     per_task = by_task(scored)
@@ -69,18 +83,12 @@ def summary(rows: list[dict]) -> dict:
                         max(sum(r["tokens_input"] + r["tokens_cache_read"] + r["tokens_cache_write"]
                                 for r in scored), 1)),
         "seconds_per_task": sum(r["seconds"] for r in scored) / n,
-        "families": {},
+        "families": _breakdown(scored, "family", FAMILIES),
+        "difficulties": _breakdown(scored, "difficulty"),
     }
     traps = [r for r in scored if r.get("twin_trap")]
     out["twin_traps"] = len(traps)
     out["wrong_twin"] = sum(r["wrong_twin"] for r in traps) / len(traps) if traps else None
-    for fam in FAMILIES:
-        fr = [r for r in scored if r["family"] == fam]
-        if fr:
-            ft = by_task(fr)
-            fres = [r["call_resistance"] for r in fr if r["call_resistance"] is not None]
-            out["families"][fam] = {"tasks": len(ft), "success": sum(ft.values()) / len(ft),
-                                    "call_resistance_median": median(fres)}
     return out
 
 
@@ -189,10 +197,14 @@ def report(meta: dict, rows: list[dict], base: tuple[dict, list] | None = None, 
              f"| Tokens per task | {_f(s['tokens_per_task'], 0)} |",
              f"| Output tokens per task | {_f(s['output_tokens_per_task'], 0)} |",
              f"| Prompt tokens from cache | {_f(s['cache_share'], pct=True)} |",
-             f"| Seconds per task | {_f(s['seconds_per_task'], 1)} |", "",
-             "| Family | Tasks | Success | Call resistance, median |", "|---|---|---|---|"]
-    for fam, f in s["families"].items():
-        lines.append(f"| {fam} | {f['tasks']} | {_f(f['success'], pct=True)} | {_f(f['call_resistance_median'])} |")
+             f"| Seconds per task | {_f(s['seconds_per_task'], 1)} |", ""]
+    for heading, groups in [("Family", s["families"]), ("Difficulty", s["difficulties"])]:
+        if groups:
+            lines += [f"| {heading} | Tasks | Success | Call resistance, median |", "|---|---|---|---|"]
+            for name, g in groups.items():
+                lines.append(f"| {name} | {g['tasks']} | {_f(g['success'], pct=True)} | "
+                             f"{_f(g['call_resistance_median'])} |")
+            lines.append("")
     lines += _stream_lines(rows, install)
     failed = sorted({r["task"] for r in rows if not r["success"]})
     if failed:
