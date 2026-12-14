@@ -11,7 +11,8 @@ EXTRA_SEEDS = ["verify-1", "verify-2", "verify-3"]
 
 
 # Streams are long, so they are checked at full mess only.
-PLAN = [(0, "smoke"), (0, "sweep"), (3, "smoke"), (3, "sweep"), (3, "tail"), (3, "streams")]
+PLAN = [(0, "smoke"), (0, "sweep"), (3, "smoke"), (3, "sweep"), (3, "tail"), (3, "horizon"), (3, "streams"),
+        (3, "reasoning")]
 
 
 def verify(seeds: list[str] | None = None, plan=PLAN, tier: str = "S") -> bool:

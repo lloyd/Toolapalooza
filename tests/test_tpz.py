@@ -330,6 +330,37 @@ class Scale(unittest.TestCase):
                       mess=3, task_set="tail")
             self.assertTrue(all(r["success"] and r["calls"] == r["min_calls"] for r in load(str(out))[1]))
 
+    def test_the_horizon_set_is_long_work_across_many_tools(self):
+        horizon = tasks.build("dev", MESSY, "horizon")
+        self.assertEqual((len(horizon), len({t.prompt for t in horizon})), (20, 20))
+        calls = sorted(t.min_calls for t in horizon)
+        tools = sorted(len(t.tools) for t in horizon)
+        self.assertGreaterEqual((calls[10], tools[10]), (25, 9))
+        self.assertTrue(all(len({x.split("/")[0] for x in t.tools}) >= 2 for t in horizon))
+        self.assertTrue(all(t.state for t in horizon if t.family == "fanout"))
+        self.assertTrue(all(len(t.dead) == 2 and not set(t.dead) & set(t.tools) for t in horizon))
+        with tempfile.TemporaryDirectory() as d:
+            out = run(harness.make("reference", None), horizon[::5], "horizon", out_dir=Path(d), seed="dev",
+                      quiet=True, mess=3, task_set="horizon")
+            self.assertTrue(all(r["success"] and r["calls"] == r["min_calls"] for r in load(str(out))[1]))
+
+    def test_a_dead_tool_fails_and_another_way_round_works(self):
+        p = MESSY["tracker"]
+        down = engine.down(MESSY, ["tracker/count_tickets", "tracker/close_ticket"])
+        with self.assertRaises(ToolError) as e:
+            down["tracker"].call(WORLD.copy(), "count_tickets", {"status": "open"})
+        self.assertEqual(e.exception.code, "unavailable")
+        self.assertEqual([t.definition() for t in down["tracker"].tools.values()],
+                         [t.definition() for t in p.tools.values()])
+        w = WORLD.copy()
+        c = tasks.Client(w, down)
+        self.assertEqual(c("tracker", "count_tickets", status="open")["count"], len(WORLD.find("ticket", status="open")))
+        t = c("tracker", "search_tickets", query=WORLD.get("ticket", 1)["title"])["items"][0]
+        c("tracker", "close_ticket", ticket_id=t["id"])
+        self.assertEqual(w.get("ticket", 1)["status"], "closed")
+        self.assertFalse({x["tool"] for x in c.calls} & {"count_tickets", "close_ticket"})
+        self.assertIsNone(p.route_around("create_ticket"))
+
     def test_one_endpoint_serves_every_namespace(self):
         backend = Backend(WORLD, PACKAGES)
         with Server(backend) as server:
@@ -412,6 +443,10 @@ class Scoring(unittest.TestCase):
         self.assertFalse(matches({"type": "integer"}, 1, True))
         self.assertTrue(matches(tasks.TITLES, ["A b", "c"], ["c", "a B"]))
         self.assertFalse(matches(tasks.TITLES, ["a", "c"], ["c"]))
+        both = {"type": "object", "properties": {"n": {"type": "integer"}, "who": tasks.TITLES}}
+        self.assertTrue(matches(both, {"n": 2, "who": ["A b"]}, {"who": ["a  B"], "n": 2.0}))
+        self.assertFalse(matches(both, {"n": 2, "who": ["A b"]}, {"n": 2}))
+        self.assertFalse(matches(both, {"n": 2, "who": ["A b"]}, {"n": 2, "who": ["A b"], "extra": 1}))
 
     def test_success_needs_the_answer_and_exactly_the_state(self):
         t = next(x for x in TASKS if x.family == "write")

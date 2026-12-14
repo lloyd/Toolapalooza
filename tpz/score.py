@@ -24,6 +24,9 @@ def matches(schema: dict, want, got) -> bool:
         if schema.get("x-unordered") and all(isinstance(x, str) for x in got):
             return sorted(map(_norm, got)) == sorted(map(_norm, want))
         return all(matches(schema["items"], w, g) for w, g in zip(want, got))
+    if t == "object" and "properties" in schema:
+        return isinstance(got, dict) and set(got) == set(want) and all(
+            matches(schema["properties"][k], want[k], got[k]) for k in want)
     return got == want
 
 

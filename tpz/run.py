@@ -4,7 +4,6 @@ import re
 import subprocess
 import time
 import traceback
-from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -12,7 +11,7 @@ from . import __version__, engine
 from .score import score
 from .harness import TASK_SECONDS
 from .server import BUDGET_FACTOR, Backend, Server, budget_for
-from .tasks import PUBLIC_SEED, build, release_seed, seed_key
+from .tasks import PUBLIC_SEED, build, dump, release_seed, seed_key
 from .world import diff, generate
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -84,11 +83,14 @@ def run(harness, tasks=None, run_id: str | None = None, trials: int = 1, out_dir
     drifted = {}
 
     def catalog_for(t):
-        if not t.drift:
+        if not t.drift and not t.dead:
             return packages
-        key = (t.drift["package"], t.drift["tool"])
+        key = (t.drift["package"], t.drift["tool"]) if t.drift else None, tuple(t.dead)
         if key not in drifted:
-            drifted[key] = dict(packages) | {key[0]: packages[key[0]].retired(key[1])}
+            base = packages
+            if t.drift:
+                base = dict(packages) | {key[0][0]: packages[key[0][0]].retired(key[0][1])}
+            drifted[key] = engine.down(base, t.dead)
         return drifted[key]
 
     backend = Backend(world, packages)
@@ -221,7 +223,7 @@ def _one(harness, backend, server, world, t, trial, run_id, quiet=False, package
             "tokens_output": usage.get("output", 0), "tokens_cache_read": usage.get("cache_read", 0),
             "tokens_cache_write": usage.get("cache_write", 0), "seconds": round(seconds, 3),
             "stream": t.stream, "skeleton": t.skeleton, "occurrence": t.occurrence, "drifts": t.drifts,
-            "after_drift": t.drift is not None}
+            "after_drift": t.drift is not None, **({"difficulty": t.difficulty} if t.difficulty else {})}
 
 
 def stable(rows: list[dict]) -> list[dict]:
@@ -229,4 +231,4 @@ def stable(rows: list[dict]) -> list[dict]:
 
 
 def task_file(tasks) -> str:
-    return "\n".join(json.dumps(asdict(t), sort_keys=True) for t in tasks) + "\n"
+    return dump(tasks)
