@@ -854,6 +854,33 @@ say("Found it.\\n" + json.dumps({{"answer": {one[0].answer!r} if ok else None}})
             row = load(str(out))[1][0]
             self.assertEqual((row["answer_ok"], row["tokens_input"], row["tokens_cache_read"]), (True, 10, 22))
 
+    def test_the_codex_adapter_bridges_servers_and_takes_the_answer(self):
+        one = tasks.select(TASKS, ["join-03"])  # its schema carries an x- note
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d) / "codex"
+            fake.write_text(f"""#!{sys.executable}
+import json, sys, urllib.request
+a = sys.argv
+urls = [v.split("=", 1)[1] for k, v in zip(a, a[1:]) if k == "-c" and v.endswith('"') and ".url=" in v]
+schema = open(a[a.index("--output-schema") + 1]).read()
+req = urllib.request.Request(json.loads(urls[0]), json.dumps({{"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+                             "params": {{}}}}).encode(), {{"Content-Type": "application/json"}})
+listed = json.load(urllib.request.urlopen(req))["result"]["tools"]
+ok = (len(urls) == 6 and listed and "x-unordered" not in schema and "shell_tool" in a
+      and "at most" in sys.stdin.read())
+say = lambda ev: print(json.dumps(ev))
+say({{"type": "item.completed", "item": {{"type": "agent_message",
+     "text": json.dumps({{"answer": {one[0].answer!r} if ok else None, "unable": None}})}}}})
+say({{"type": "turn.completed", "usage": {{"input_tokens": 16, "cached_input_tokens": 11, "output_tokens": 7}}}})
+""")
+            fake.chmod(0o755)
+            h = harness.make(f"cmd:python3 {ROOT / 'adapters' / 'codex.py'} --codex {fake} "
+                             f"--traces {Path(d) / 'traces'}", None)
+            out = run(h, one, "codex-run", out_dir=Path(d), seed="dev", quiet=True)
+            row = load(str(out))[1][0]
+            self.assertEqual((row["answer_ok"], row["tokens_input"], row["tokens_cache_read"]), (True, 5, 11))
+            self.assertTrue((Path(d) / "traces" / "join-03.jsonl").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
