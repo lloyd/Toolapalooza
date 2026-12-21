@@ -255,11 +255,15 @@ def make_handler(backend: Backend, base_url: str):
     return Handler
 
 
+class _Listener(ThreadingHTTPServer):
+    request_queue_size = 256  # harnesses open one MCP connection per package at once, 60 at tier L
+
+
 class Server:
     """The backend on a local port, in a background thread."""
 
     def __init__(self, backend: Backend, host: str = "127.0.0.1", port: int = 0):
-        self.httpd = ThreadingHTTPServer((host, port), None)
+        self.httpd = _Listener((host, port), None)
         self.httpd.daemon_threads = True
         self.url = f"http://{host}:{self.httpd.server_address[1]}"
         self.httpd.RequestHandlerClass = make_handler(backend, self.url)
