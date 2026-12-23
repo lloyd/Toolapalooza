@@ -29,6 +29,7 @@ Toolapalooza measures harnesses, not models. A seeded, fictional company sits be
 7. **Prompts never name a tool or package.** They are written from a person's point of view. *Why:* finding the tool is the job.
 8. **Mess must be discoverable.** Any defect planted in a tool can be found by probing it. *Why:* mess that cannot be detected is unfair, not hard.
 9. **Owner:** Lloyd Hilaiel accepts SOWs and amendments to Purpose and the rules.
+10. **Every change lands through a pull request, and the agent that opens it sees it through.** GitHub refuses direct pushes to `main`. The agent fixes failing checks, answers each review finding with a fix or a reason, then merges with a merge commit, never bypassing a check. It needs Lloyd's yes first for a new SOW or a change to Purpose or the rules, given in its session or by Lloyd on the pull request, and says there where it got it. Anything else merges once checks pass. *Why:* people decide what changes, and agents do the rest.
 
 ## How it works
 
