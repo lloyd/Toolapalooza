@@ -2,18 +2,18 @@
 
 ## TL;DR
 
-**Goal:** Give each seed 2,580 tasks, including 258 extreme cases with exact solutions.
+**Goal:** Give each seed 2,580 tasks, 258 of them extreme, with exact solutions.
 
-**Context:** The five existing sets give 30 + 200 + 1,000 + 40 + 20 tasks. The pilot came close to perfect on the sweep. A long series of identical edits can still be easy to plan.
+**Context:** The five existing sets give 1,290 tasks. The pilot nearly aced the sweep, and long runs of identical edits can be easy to plan.
 
 **In:**
 - A reasoning set with 215 requests each for propagation, scheduling, packing, reconciliation, matching and dispatch.
-- Five difficulty bands per category, 43 cases per band. The top band covers a tenth of the combined inventory.
+- Five difficulty bands per category, 43 cases each. The top band is 10% of tasks.
 - Reference programs, exact scoring, selection, reporting, tests and replay.
 
 **Out:**
-- Changing the existing sets, the world, the model or the call cap.
-- A claim about measured model failure rates before a campaign runs.
+- Changing the existing sets, world, model or call cap.
+- Claims about model failure rates before a campaign runs.
 
 ## Decisions
 
